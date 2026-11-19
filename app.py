@@ -1,0 +1,2706 @@
+import os
+import shutil
+import io
+import sys
+import json
+import struct
+import base64
+import threading
+import subprocess
+import webbrowser
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from socketserver import ThreadingMixIn
+from urllib.parse import urlparse
+
+import dbf
+from PIL import Image
+from config import *
+import config as root_cfg
+import mod_manager
+import clone_unit_everywhere as clone_everywhere_mod
+
+from parsers import (
+    OnTheFlyResourceManager,
+    clean_id,
+    load_dbf_data,
+    remove_magenta,
+    image_cache,
+    parse_capital_icons_ff,
+)
+from capital_builder import build_capitals_html
+
+
+class FastResourceManager(OnTheFlyResourceManager):
+    """Индексатор ресурсов с точной распаковкой байтов по запросу."""
+
+    def build_indexes(self):
+        print("Индексируем архивы ресурсов (on-the-fly)...")
+        self._index_events(EVENTS_FF)
+        self._index_batunits(BATUNITS_FF)
+        self._index_voices(MIDGARD_WDB)
+        cap_b64 = parse_capital_icons_ff(ISOANIM_FF)
+        for race_id, data_uri in cap_b64.items():
+            if "," in data_uri:
+                self.cap_icons_raw[race_id] = base64.b64decode(data_uri.split(",", 1)[1])
+
+    def _index_events(self, filepath):
+        blocks = self._read_mqrc_blocks(filepath)
+        if not blocks:
+            return
+        uid_to_name = {}
+        fl_data = blocks.get(2, b"")
+        if fl_data:
+            count, = struct.unpack_from("<I", fl_data, 0)
+            p = 4
+            for _ in range(count):
+                if p + 260 > len(fl_data):
+                    break
+                name = fl_data[p:p + 256].split(b"\x00")[0].decode("ascii", errors="ignore").upper()
+                f_uid, = struct.unpack_from("<I", fl_data, p + 256)
+                uid_to_name[f_uid] = name
+                p += 260
+
+        idx_uid = next((u for u, n in uid_to_name.items() if n.endswith("INDEX.OPT")), None)
+        opt_uid = next((u for u, n in uid_to_name.items() if n.endswith("IMAGES.OPT")), None)
+        idx_data = blocks.get(idx_uid, b"") if idx_uid else b""
+        opt_data = blocks.get(opt_uid, b"") if opt_uid else b""
+        self.events_raw = {u: b for u, b in blocks.items() if u in uid_to_name and b.startswith(b"\x89PNG")}
+
+        idx_records = []
+        if idx_data:
+            p = 8
+            rec_count, = struct.unpack_from("<I", idx_data, 0)
+            for _ in range(rec_count):
+                name_end = idx_data.find(b"\x00", p)
+                if name_end == -1 or name_end + 13 > len(idx_data):
+                    break
+                name = idx_data[p:name_end].decode("ascii", errors="ignore").upper()
+                p = name_end + 1
+                a, b, c = struct.unpack_from("<III", idx_data, p)
+                p += 12
+                idx_records.append({"name": name, "a": a, "b": b, "c": c})
+            idx_records.sort(key=lambda x: x["name"])
+
+        for i, rec in enumerate(idx_records):
+            if i == 0:
+                continue
+            png_uid, desc_a, desc_b = idx_records[i - 1]["c"], rec["a"], rec["b"]
+            if png_uid in self.events_raw and desc_b > 0 and desc_a + desc_b <= len(opt_data):
+                self.portraits_map[rec["name"]] = ("slice", png_uid, opt_data[desc_a:desc_a + desc_b])
+
+        for u, fname in uid_to_name.items():
+            if fname.endswith(".PNG") and u in self.events_raw:
+                key = fname[:-4]
+                if key not in self.portraits_map:
+                    self.portraits_map[key] = ("raw", self.events_raw[u])
+    def _index_voices(self, filepath):
+        blocks = self._read_mqrc_blocks(filepath)
+        cat_data = blocks.get(1, b"")
+        candidates = {}
+        search_pos = 0
+        while True:
+            idx = cat_data.find(b"G000UU", search_pos)
+            if idx == -1:
+                break
+            search_pos = idx + 6
+            if idx >= 4 and idx + 16 <= len(cat_data):
+                wav_uid, = struct.unpack_from("<I", cat_data, idx - 4)
+                raw_name = cat_data[idx:idx + 16]
+                end = raw_name.find(b"\x00")
+                full_id = (raw_name[:end] if end != -1 else raw_name).decode("ascii", errors="ignore").upper()
+                if len(full_id) >= 10 and wav_uid in blocks and blocks[wav_uid].startswith(b"RIFF"):
+                    candidates.setdefault(full_id[:10], []).append((full_id, blocks[wav_uid]))
+        for unit_id, wav_list in candidates.items():
+            wav_list.sort(key=lambda it: (0 if ("ACK1" in it[0] or "SEL" in it[0]) else (1 if "ACK" in it[0] else 2), it[0]))
+            self.voices_raw[unit_id] = wav_list[0][1]
+
+    def get_portrait_png(self, uid):
+        entry = self.portraits_map.get(uid)
+        if not entry:
+            return None
+        try:
+            if entry[0] == "raw":
+                img = remove_magenta(Image.open(io.BytesIO(entry[1])))
+
+            else:
+                _, png_uid, desc_bytes = entry
+                src_key = f"EVT_RAW_{png_uid}"
+                if src_key not in image_cache:
+                    image_cache[src_key] = remove_magenta(Image.open(io.BytesIO(self.events_raw[png_uid])))
+                src_img = image_cache[src_key]
+                name_start = 1039
+                name_end = desc_bytes.find(b"\x00", name_start)
+                p = (name_end + 1) if (name_end != -1 and name_end - name_start <= 50) else 1050
+                num_frames, canvas_w, canvas_h = struct.unpack_from("<III", desc_bytes, p)
+                frames_offset = p + 12
+                if canvas_w == 0 or canvas_h == 0:
+                    canvas_w, canvas_h = struct.unpack_from("<II", desc_bytes, 3)
+                img = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+                for j in range(num_frames):
+                    offset = frames_offset + j * 24
+                    if offset + 24 > len(desc_bytes):
+                        break
+                    dx, dy, sx, sy, w, h = struct.unpack_from("<6I", desc_bytes, offset)
+                    img.paste(src_img.crop((sx, sy, sx + w, sy + h)), (dx, dy))
+            out = io.BytesIO()
+            img.save(out, format="PNG")
+            return out.getvalue()
+        except Exception:
+            return None
+
+    def find_best_battle_key(self, target_uid):
+        return super().find_best_battle_key(target_uid)
+
+
+import builtins
+from datetime import datetime
+
+PROGRESS_STATE = {
+    "active": False,
+    "title": "Выполняется операция...",
+    "logs": [],
+}
+
+
+def set_progress(active, title="Выполняется операция...", clear_logs=False):
+    PROGRESS_STATE["active"] = active
+    if title:
+        PROGRESS_STATE["title"] = title
+    if clear_logs:
+        PROGRESS_STATE["logs"] = []
+
+
+_orig_print = builtins.print
+
+
+def _tracked_print(*args, **kwargs):
+    msg = " ".join(str(a) for a in args).strip()
+    if msg:
+        ts = datetime.now().strftime("%H:%M:%S")
+        PROGRESS_STATE["logs"].append(f"[{ts}] {msg}")
+        if len(PROGRESS_STATE["logs"]) > 40:
+            PROGRESS_STATE["logs"] = PROGRESS_STATE["logs"][-40:]
+    if _orig_print and getattr(sys, "stdout", None) is not None:
+        try:
+            _orig_print(*args, **kwargs)
+        except Exception:
+            pass
+
+
+builtins.print = _tracked_print
+
+RES = FastResourceManager()
+UNITS_CACHE = []
+ALL_ATTACKS_CACHE = []
+
+def build_units_metadata():
+    """Быстро читает только DBF и сопоставляет ID медиа-ключей без рендера картинок."""
+    global UNITS_CACHE
+    print("Загружаем базы данных (DBF)...")
+    gunits = load_dbf_data(GUNITS_DBF)
+    gattacks = load_dbf_data(GATTACKS_DBF)
+    tglobal = load_dbf_data(TGLOBAL_DBF)
+    txt_map = {clean_id(r.get("TXT_ID")): str(r.get("TEXT", "")).strip() for r in tglobal if clean_id(r.get("TXT_ID"))}
+    attack_map = {clean_id(atk.get("ATT_ID")): atk for atk in gattacks if clean_id(atk.get("ATT_ID"))}
+    gimmu = load_dbf_data(os.path.join(DBF_DIR, "Gimmu.dbf"))
+    gimmuc = load_dbf_data(os.path.join(DBF_DIR, "GimmuC.dbf"))
+    latts = load_dbf_data(os.path.join(DBF_DIR, "LAttS.dbf"))
+    lattr = load_dbf_data(os.path.join(DBF_DIR, "LAttR.dbf"))
+    gdynupgr = load_dbf_data(os.path.join(DBF_DIR, "GDynUpgr.DBF"))
+    dyn_map = {clean_id(r.get("UPGRADE_ID")).upper(): r for r in gdynupgr if clean_id(r.get("UPGRADE_ID"))}
+    gmabi_rows = load_dbf_data(os.path.join(DBF_DIR, "GMabi.dbf"))
+    flying_units = set()
+    for r in gmabi_rows:
+        u_fly = clean_id(r.get("UNIT_ID")).upper()
+        if u_fly:
+            flying_units.add(u_fly)
+
+    gtransf_rows = load_dbf_data(os.path.join(DBF_DIR, "Gtransf.dbf"))
+    transf_by_att = {}
+    for r in gtransf_rows:
+        a_key = clean_id(r.get("ATTACK_ID")).upper()
+        t_val = clean_id(r.get("TRANSF_ID")).upper()
+        if a_key and t_val and t_val != "G000000000":
+            transf_by_att.setdefault(a_key, []).append(t_val)
+
+    source_names = dict(SOURCE_NAMES)
+    for r in latts:
+        sid = r.get("ID")
+        t_ref = clean_id(r.get("NAME_TXT"))
+        if sid is not None and t_ref in txt_map:
+            source_names[sid] = txt_map[t_ref]
+
+    reach_names = dict(REACH_NAMES)
+    for r in lattr:
+        rid = r.get("ID")
+        t_ref = clean_id(r.get("NAME_TXT"))
+        if rid is not None and t_ref in txt_map:
+            reach_names[rid] = txt_map[t_ref]
+
+    latts_code_to_id = {}
+    for r in latts:
+        if r.get("ID") is not None:
+            for k, v in r.items():
+                if k.upper() != "ID" and str(v).strip().lower().startswith("g000"):
+                    latts_code_to_id[str(v).strip().lower()] = int(r["ID"])
+
+    unit_immunities = {}
+    unit_wards = {}
+    unit_immu_raw = {}
+    for row in (gimmu + gimmuc):
+        u_id = clean_id(row.get("UNIT_ID")).upper()
+        if not u_id:
+            continue
+        raw_src = row.get("IMMUNITY") if row.get("IMMUNITY") is not None else row.get("SOURCE")
+        cat = row.get("IMMUNECAT") if row.get("IMMUNECAT") is not None else row.get("IMMU_CAT")
+        if raw_src is None or cat is None:
+            continue
+        src_id = latts_code_to_id.get(str(raw_src).strip().lower(), raw_src) if isinstance(raw_src, str) else raw_src
+        try:
+            cat_int = int(cat)
+            src_int = int(src_id)
+        except (ValueError, TypeError):
+            continue
+        src_label = source_names.get(src_int, "")
+        if src_label:
+            if cat_int == 3:
+                unit_immunities.setdefault(u_id, []).append(src_label)
+                unit_immu_raw.setdefault(u_id, {})[src_int] = 3
+            elif cat_int == 2:
+                unit_wards.setdefault(u_id, []).append(src_label)
+                unit_immu_raw.setdefault(u_id, {})[src_int] = 2
+
+    global ALL_ATTACKS_CACHE
+    all_atks = []
+    for aid, atk in attack_map.items():
+        aname = txt_map.get(clean_id(atk.get("NAME_TXT")), f"Атака {aid}")
+        pwr = int(atk.get("POWER")) if atk.get("POWER") is not None else 100
+        dmg = int(atk.get("QTY_DAM") or 0)
+        heal = int(atk.get("QTY_HEAL") or 0)
+        rch = int(atk.get("REACH") or 3)
+        src = int(atk.get("SOURCE") or 0)
+        all_atks.append({
+            "id": aid.upper(),
+            "name": aname,
+            "power_num": pwr,
+            "val_label": "Лечение" if heal > 0 else "Урон",
+            "val_num": heal if heal > 0 else dmg,
+            "source_id": src,
+            "source": source_names.get(src, "Оружие"),
+            "initiative": int(atk.get("INITIATIVE") or 50),
+            "reach_id": rch,
+            "reach": reach_names.get(rch, "Соседний воин"),
+            "targets": 6 if rch == 1 else 1,
+            "atk_class": int(atk.get("CLASS") or 1),
+            "atk_level": int(atk.get("LEVEL") or 1),
+            "infinite": bool(atk.get("INFINITE") in (True, "T", 1)),
+            "alt_attack": clean_id(atk.get("ALT_ATTACK")).upper() or "G000000000",
+            "ward1": str(atk.get("WARD1") or "").strip().upper(),
+            "ward2": str(atk.get("WARD2") or "").strip().upper(),
+            "ward3": str(atk.get("WARD3") or "").strip().upper(),
+            "ward4": str(atk.get("WARD4") or "").strip().upper(),
+            "transf_units": transf_by_att.get(aid.upper(), []),
+        })
+    all_atks.sort(key=lambda x: x["name"])
+    ALL_ATTACKS_CACHE = all_atks
+    units_sorted = sorted(gunits, key=lambda x: str(x.get("UNIT_ID", "")))
+    name_txt_to_uid = {}
+    attack_to_unit = {}
+    for u in units_sorted:
+        u_id = clean_id(u.get("UNIT_ID")).upper()
+        n_ref = clean_id(u.get("NAME_TXT")).upper()
+        a_id = clean_id(u.get("ATTACK_ID")).upper()
+        if u_id in RES.portraits_map:
+            if n_ref:
+                name_txt_to_uid.setdefault(n_ref, u_id)
+            if a_id and a_id != "G000000000":
+                attack_to_unit.setdefault(a_id, u_id)
+
+    units_data = []
+    for unit in units_sorted:
+        uid = clean_id(unit.get("UNIT_ID")).upper()
+        if not uid:
+            continue
+
+        name_ref = clean_id(unit.get("NAME_TXT"))
+        desc_ref = clean_id(unit.get("DESC_TXT"))
+        base_uid = clean_id(unit.get("BASE_UNIT")).upper()
+        prev_uid = clean_id(unit.get("PREV_ID")).upper()
+        atk1_uid = clean_id(unit.get("ATTACK_ID")).upper()
+        donor_by_atk = attack_to_unit.get(atk1_uid)
+
+        port_key = ""
+        for cand in (base_uid, uid, name_txt_to_uid.get(name_ref.upper()), donor_by_atk, prev_uid):
+            if cand and cand != "G000000000" and cand in RES.portraits_map:
+                port_key = cand
+                break
+
+        bat_key = None
+        for cand in (base_uid, uid, donor_by_atk, prev_uid):
+            if cand and cand != "G000000000":
+                bat_key = RES.find_best_battle_key(cand)
+                if bat_key:
+                    break
+
+        xp_next = unit.get("XP_NEXT")
+        xp_str = f"0 / {xp_next}" if xp_next and int(xp_next) > 0 else "Макс."
+        immu_list = unit_immunities.get(uid) or (unit_immunities.get(base_uid) if base_uid else None)
+        ward_list = unit_wards.get(uid) or (unit_wards.get(base_uid) if base_uid else None)
+
+        stats = {
+            "Уровень": unit.get("LEVEL", 1),
+            "Опыт": xp_str,
+            "ОЗ": unit.get("HIT_POINT", 0),
+            "Броня": unit.get("ARMOR") or 0,
+            "Иммунитет": ", ".join(dict.fromkeys(immu_list)) if immu_list else "Нет",
+            "Стойкость": ", ".join(dict.fromkeys(ward_list)) if ward_list else "Нет",
+        }
+
+        attacks = []
+        for atk_id_raw in [unit.get("ATTACK_ID"), unit.get("ATTACK2_ID")]:
+            atk_id = clean_id(atk_id_raw)
+            if atk_id and atk_id in attack_map:
+                atk = attack_map[atk_id]
+                atk_name = txt_map.get(clean_id(atk.get("NAME_TXT")), f"Атака {atk_id}")
+                alt_aid = clean_id(atk.get("ALT_ATTACK")).upper() or "G000000000"
+                alt_atk_row = attack_map.get(alt_aid.lower()) or attack_map.get(alt_aid)
+                alt_atk_name = txt_map.get(clean_id(alt_atk_row.get("NAME_TXT")), "") if alt_atk_row else ""
+                alt_attack_data = None
+                if alt_atk_row:
+                    a_heal = alt_atk_row.get("QTY_HEAL")
+                    a_dmg = alt_atk_row.get("QTY_DAM")
+                    a_is_heal = bool(a_heal and str(a_heal) not in ("0", "None", ""))
+                    alt_attack_data = {
+                        "id": alt_aid,
+                        "name": alt_atk_name,
+                        "power_num": int(alt_atk_row.get("POWER")) if alt_atk_row.get("POWER") is not None else 100,
+                        "val_label": "Лечение" if a_is_heal else "Урон",
+                        "val_num": int(a_heal if a_is_heal else (a_dmg or 0)),
+                        "source_id": int(alt_atk_row.get("SOURCE") or 0),
+                        "initiative": int(alt_atk_row.get("INITIATIVE") or 50),
+                        "reach_id": int(alt_atk_row.get("REACH") or 3),
+                        "atk_class": int(alt_atk_row.get("CLASS") or 1),
+                        "atk_level": int(alt_atk_row.get("LEVEL") or 1),
+                        "infinite": bool(alt_atk_row.get("INFINITE") in (True, "T", "t", 1)),
+                        "ward1": str(alt_atk_row.get("WARD1") or "").strip().upper(),
+                        "ward2": str(alt_atk_row.get("WARD2") or "").strip().upper(),
+                        "ward3": str(alt_atk_row.get("WARD3") or "").strip().upper(),
+                        "ward4": str(alt_atk_row.get("WARD4") or "").strip().upper(),
+                        "transf_units": transf_by_att.get(alt_aid, []),
+                    }
+                power = atk.get("POWER")
+                dmg = atk.get("QTY_DAM")
+                heal = atk.get("QTY_HEAL")
+                reach_id = atk.get("REACH")
+                val_label = "Лечение" if (heal and str(heal) not in ("0", "None", "")) else "Урон"
+                val_num = heal if val_label == "Лечение" else (dmg if dmg and str(dmg) not in ("0", "None", "") else 0)
+                src_num = int(atk.get("SOURCE") or 0)
+                rch_num = int(reach_id or 3)
+                attacks.append({
+                    "id": atk_id.upper(),
+                    "name": atk_name,
+                    "accuracy": f"{power}%" if power is not None else "100%",
+                    "power_num": int(power) if power is not None else 100,
+                    "val_label": val_label,
+                    "val_num": int(val_num or 0),
+                    "source_id": src_num,
+                    "source": source_names.get(src_num, "Оружие"),
+                    "initiative": int(atk.get("INITIATIVE") or 0),
+                    "reach_id": rch_num,
+                    "reach": reach_names.get(rch_num, "Соседний воин"),
+                    "targets": 6 if rch_num == 1 else 1,
+                    "atk_class": int(atk.get("CLASS") or 1),
+                    "atk_level": int(atk.get("LEVEL") or 1),
+                    "infinite": bool(atk.get("INFINITE") in (True, "T", "t", 1)),
+                    "alt_attack": alt_aid,
+                    "alt_attack_name": alt_atk_name,
+                    "alt_attack_data": alt_attack_data,
+                    "ward1": str(atk.get("WARD1") or "").strip().upper(),
+                    "ward2": str(atk.get("WARD2") or "").strip().upper(),
+                    "ward3": str(atk.get("WARD3") or "").strip().upper(),
+                    "ward4": str(atk.get("WARD4") or "").strip().upper(),
+                    "transf_units": transf_by_att.get(atk_id.upper(), []),
+                })
+
+        upg1_id = clean_id(unit.get("DYN_UPG1")).upper()
+        upg2_id = clean_id(unit.get("DYN_UPG2")).upper()
+        upg_lv = unit.get("DYN_UPG_LV") or 10
+        u1 = dyn_map.get(upg1_id, {})
+        u2 = dyn_map.get(upg2_id, {})
+
+        def fmt_dyn(col, sfx=""):
+            v1 = u1.get(col) or 0
+            v2 = u2.get(col) or 0
+            if v1 == 0 and v2 == 0:
+                return ""
+            s1 = f"{'+' if v1 > 0 else ''}{v1}{sfx}"
+            s2 = f"{'+' if v2 > 0 else ''}{v2}{sfx}"
+            return f"{s1}/ур." if (v1 == v2 or not u2) else f"до {upg_lv} ур.: {s1}, после: {s2}"
+
+        dyn_upgr = {}
+        for lbl, col, sfx in [
+            ("ОЗ", "HIT_POINT", ""), ("Броня", "ARMOR", ""), ("Опыт", "XP_NEXT", ""),
+            ("Точность", "POWER", "%"), ("Урон", "DAMAGE", ""), ("Лечение", "HEAL", ""),
+            ("Инициатива", "INITIATIVE", ""), ("Лидерство", "LEADERSHIP", ""), ("Очки движения", "MOVE", ""),
+        ]:
+            t = fmt_dyn(col, sfx)
+            if t:
+                dyn_upgr[lbl] = t
+
+        is_leader = (unit.get("UNIT_CAT") == 2)
+        leader_stats = {
+            "Лидерство": unit.get("LEADERSHIP", 0),
+            "Очки движения": unit.get("MOVE", 0),
+            "Обзор": unit.get("SCOUT", 0),
+        } if is_leader else {}
+
+        def _parse_cda_dict(u_rec):
+            if not u_rec:
+                return {}
+            res_c = {}
+            for k in ("HIT_POINT", "ARMOR", "DAMAGE", "INITIATIVE", "HEAL", "MOVE", "XP_NEXT", "XP_KILLED", "REVIVE_C", "HEAL_C", "TRAINING_C"):
+                v = u_rec.get(k)
+                if isinstance(v, str) and ":" in v:
+                    res_c[k] = _parse_gold_cost(v)
+                else:
+                    res_c[k] = int(v or 0)
+            return res_c
+
+        raw_dbf = {
+            "UNIT_CAT": int(unit.get("UNIT_CAT") or 0),
+            "BRANCH": int(unit.get("BRANCH") or 0),
+            "SUBRACE": int(unit.get("SUBRACE") or 0),
+            "DEATH_ANIM": int(unit.get("DEATH_ANIM") or 5),
+            "SIZE_SMALL": bool(unit.get("SIZE_SMALL") in (True, "T", 1)),
+            "REGEN": int(unit.get("REGEN") or 0),
+            "ATCK_TWICE": bool(unit.get("ATCK_TWICE") in (True, "T", 1)),
+            "WATER_ONLY": bool(unit.get("WATER_ONLY") in (True, "T", 1)),
+            "CAN_FLY": (uid in flying_units),
+            "XP_KILLED": int(unit.get("XP_KILLED") or 0),
+            "ENROLL_GOLD": _parse_gold_cost(unit.get("ENROLL_C")),
+            "REVIVE_GOLD": _parse_gold_cost(unit.get("REVIVE_C")),
+            "HEAL_GOLD": _parse_gold_cost(unit.get("HEAL_C")),
+            "TRAIN_GOLD": _parse_gold_cost(unit.get("TRAINING_C")),
+            "DYN_UPG1": upg1_id or "G000000000",
+            "DYN_UPG2": upg2_id or "G000000000",
+            "CDA1": _parse_cda_dict(u1),
+            "CDA2": _parse_cda_dict(u2),
+            "LEADER_CAT": "None" if unit.get("LEADER_CAT") is None else str(unit.get("LEADER_CAT")),
+            "port_donor": port_key or uid,
+            "bat_donor": (bat_key[:10] if bat_key else uid),
+            "voice_donor": uid if uid in RES.voices_raw else "",
+        }
+
+        units_data.append({
+            "id": uid,
+            "name": txt_map.get(name_ref, f"Unknown ({name_ref})"),
+            "desc": txt_map.get(desc_ref, "Описание отсутствует."),
+            "race": clean_id(unit.get("RACE_ID")).upper(),
+            "is_leader": is_leader,
+            "portrait": f"/api/portrait/{port_key}" if port_key else "",
+            "battle_anim": f"/api/battle/{bat_key}" if bat_key else "",
+            "voice": f"/api/voice/{uid}" if uid in RES.voices_raw else "",
+            "stats": stats,
+            "xp_next_num": int(xp_next or 0),
+            "immu_map": unit_immu_raw.get(uid) or (unit_immu_raw.get(base_uid) if base_uid else {}) or {},
+            "attacks": attacks,
+            "leader_stats": leader_stats,
+            "dyn_upgr": dyn_upgr,
+            "raw_dbf": raw_dbf,
+        })
+
+    UNITS_CACHE = units_data
+    print(f"Готово! Проиндексировано юнитов: {len(UNITS_CACHE)}")
+
+
+class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
+    daemon_threads = True
+
+
+class UnitForgeHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def _send_bytes(self, content, content_type, status=200):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(content)))
+        if "text/html" in content_type or "application/json" in content_type:
+            self.send_header("Cache-Control", "no-store, must-revalidate")
+        else:
+            self.send_header("Cache-Control", "max-age=3600")
+        self.end_headers()
+        self.wfile.write(content)
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+
+        if path == "/" or path == "/index.html":
+            with open(os.path.join(base_dir, "template.html"), "rb") as f:
+                self._send_bytes(f.read(), "text/html; charset=utf-8")
+            return
+
+        if path == "/Disciples2_Capitals.html":
+            with open(os.path.join(base_dir, "capital_template.html"), "rb") as f:
+                self._send_bytes(f.read(), "text/html; charset=utf-8")
+            return
+
+        if path == "/api/units":
+            self._send_bytes(json.dumps(UNITS_CACHE, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+            return
+
+        if path == "/api/attacks":
+            self._send_bytes(json.dumps(ALL_ATTACKS_CACHE, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+            return
+
+        if path == "/api/game_dir":
+            is_valid = os.path.exists(os.path.join(root_cfg.GAME_DIR, "Globals", "Gunits.dbf"))
+            data = json.dumps({"game_dir": root_cfg.GAME_DIR, "valid": is_valid}, ensure_ascii=False).encode("utf-8")
+            self._send_bytes(data, "application/json; charset=utf-8")
+            return
+
+        if path == "/api/progress":
+            data = json.dumps(PROGRESS_STATE, ensure_ascii=False).encode("utf-8")
+            self._send_bytes(data, "application/json; charset=utf-8")
+            return
+
+        if path == "/api/backups":
+            backups = root_cfg.list_game_backups(root_cfg.GAME_DIR)
+            data = json.dumps({"backups": backups, "game_dir": root_cfg.GAME_DIR}, ensure_ascii=False).encode("utf-8")
+            self._send_bytes(data, "application/json; charset=utf-8")
+            return
+
+        if path == "/api/validate_db":
+            report = validate_database_integrity()
+            data = json.dumps(report, ensure_ascii=False).encode("utf-8")
+            self._send_bytes(data, "application/json; charset=utf-8")
+            return
+
+        if path == "/api/mods":
+            mods = mod_manager.list_mods()
+            data = json.dumps({"mods": mods, "mods_dir": mod_manager.MODS_DIR}, ensure_ascii=False).encode("utf-8")
+            self._send_bytes(data, "application/json; charset=utf-8")
+            return
+
+        if path == "/api/capitals_meta":
+            from parsers import parse_capitals_data
+            cap_data = parse_capitals_data(lazy_media=True)
+            self._send_bytes(json.dumps(cap_data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+            return
+
+        if path.startswith("/api/capital_sprite/"):
+            from urllib.parse import unquote
+            from parsers import _get_cached_capital_sprites
+            spr_key = unquote(path[len("/api/capital_sprite/"):]).upper()
+            sprites_map = _get_cached_capital_sprites()
+            render_fn = sprites_map.get("_render")
+            if render_fn:
+                media = render_fn(spr_key)
+                if media:
+                    mime_type, img_bytes = media
+                    return self._send_bytes(img_bytes, mime_type)
+            return self.send_error(404)
+
+        if path.startswith("/api/bld_icon/"):
+            from urllib.parse import unquote
+            from parsers import _get_cached_bld_icons
+            icon_key = unquote(path[len("/api/bld_icon/"):]).upper()
+            uri = _get_cached_bld_icons().get(icon_key)
+            if uri and "," in uri:
+                return self._send_bytes(base64.b64decode(uri.split(",", 1)[1]), "image/png")
+            return self.send_error(404)
+
+        if path == "/api/capital_icons":
+            icons_map = {r: f"/api/capital_icon/{r}" for r in RES.cap_icons_raw}
+            self._send_bytes(json.dumps(icons_map).encode("utf-8"), "application/json; charset=utf-8")
+            return
+
+        if path.startswith("/api/capital_icon/"):
+            gif_data = RES.cap_icons_raw.get(path.split("/")[-1].upper())
+            return self._send_bytes(gif_data, "image/gif") if gif_data else self.send_error(404)
+
+        if path.startswith("/api/portrait/"):
+            png_data = RES.get_portrait_png(path.split("/")[-1].upper())
+            return self._send_bytes(png_data, "image/png") if png_data else self.send_error(404)
+
+        if path.startswith("/api/battle/"):
+            media = RES.get_battle_media(path.split("/")[-1].upper())
+            if media:
+                self._send_bytes(media[1], media[0])
+            else:
+                self.send_error(404)
+            return
+
+        if path.startswith("/api/voice/"):
+            wav_data = RES.voices_raw.get(path.split("/")[-1].upper())
+            return self._send_bytes(wav_data, "audio/wav") if wav_data else self.send_error(404)
+
+        self.send_error(404)
+
+    def _handle_post_error(self, exc):
+        set_progress(False)
+        if isinstance(exc, PermissionError) or getattr(exc, "errno", None) == 13 or "Permission denied" in str(exc):
+            msg = "Доступ к файлам игры заблокирован!\n\nЗакройте игру (Discipl2.exe) и редактор карт (ScenEdit.exe) перед сохранением или восстановлением файлов."
+            status = 423
+        else:
+            msg = str(exc)
+            status = 500
+        err = json.dumps({"ok": False, "message": msg}, ensure_ascii=False).encode("utf-8")
+        self._send_bytes(err, "application/json; charset=utf-8", status=status)
+
+    def do_POST(self):
+        try:
+            self._dispatch_post()
+        except Exception as exc:
+            self._handle_post_error(exc)
+
+    def _dispatch_post(self):
+        path = urlparse(self.path).path
+        if path == "/api/change_building_unit":
+            try:
+                content_len = int(self.headers.get("Content-Length", 0))
+                raw_body = self.rfile.read(content_len).decode("utf-8")
+                payload = json.loads(raw_body)
+                bid = str(payload.get("bid", "")).strip().upper()
+                target_uid = str(payload.get("target_uid", "")).strip().upper()
+                new_uid = str(payload.get("new_uid", "")).strip().upper()
+                auto_clone = bool(payload.get("auto_clone", False))
+                target_level = int(payload.get("target_level") or 1)
+                custom_name = str(payload.get("custom_name", "")).strip()
+
+                if auto_clone:
+                    ok_c, res_uid_or_msg = create_leveled_unit_clone(new_uid, target_level, custom_name)
+                    if not ok_c:
+                        resp = json.dumps({"ok": False, "message": res_uid_or_msg}, ensure_ascii=False).encode("utf-8")
+                        self._send_bytes(resp, "application/json; charset=utf-8", status=400)
+                        return
+                    new_uid = res_uid_or_msg
+
+                ok, msg = apply_building_unit_change(bid, new_uid, target_uid)
+                resp = json.dumps({"ok": ok, "message": msg}, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(resp, "application/json; charset=utf-8", status=200 if ok else 400)
+            except Exception as exc:
+                self._handle_post_error(exc)
+            return
+
+        if path == "/api/edit_building_text":
+            try:
+                content_len = int(self.headers.get("Content-Length", 0))
+                raw_body = self.rfile.read(content_len).decode("utf-8")
+                payload = json.loads(raw_body)
+                bid = str(payload.get("bid", "")).strip().upper()
+                new_title = str(payload.get("title", "")).strip()
+                new_desc = str(payload.get("desc", "")).strip()
+                ok, msg = apply_building_text_change(bid, new_title, new_desc)
+                resp = json.dumps({"ok": ok, "message": msg}, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(resp, "application/json; charset=utf-8", status=200 if ok else 400)
+            except Exception as exc:
+                self._handle_post_error(exc)
+            return
+
+        if path == "/api/change_race_leader":
+            try:
+                content_len = int(self.headers.get("Content-Length", 0))
+                raw_body = self.rfile.read(content_len).decode("utf-8")
+                payload = json.loads(raw_body)
+                race_id = str(payload.get("race_id", "")).strip().upper()
+                slot_field = str(payload.get("field", "")).strip().upper()
+                old_uid = str(payload.get("old_uid", "")).strip().upper()
+                new_uid = str(payload.get("new_uid", "")).strip().upper()
+                auto_clone = bool(payload.get("auto_clone", False))
+                custom_name = str(payload.get("custom_name", "")).strip()
+                ok, msg = apply_race_leader_change(race_id, slot_field, old_uid, new_uid, auto_clone, custom_name)
+                resp = json.dumps({"ok": ok, "message": msg}, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(resp, "application/json; charset=utf-8", status=200 if ok else 400)
+            except Exception as exc:
+                self._handle_post_error(exc)
+            return
+
+        if path == "/api/save_unit":
+            try:
+                content_len = int(self.headers.get("Content-Length", 0))
+                raw_body = self.rfile.read(content_len).decode("utf-8")
+                payload = json.loads(raw_body)
+                ok, msg, final_uid = save_edited_unit(payload)
+                resp = json.dumps({"ok": ok, "message": msg, "unit_id": final_uid}, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(resp, "application/json; charset=utf-8", status=200 if ok else 400)
+            except Exception as exc:
+                self._handle_post_error(exc)
+            return
+
+        if path == "/api/delete_unit":
+            try:
+                content_len = int(self.headers.get("Content-Length", 0))
+                raw_body = self.rfile.read(content_len).decode("utf-8")
+                payload = json.loads(raw_body)
+                uid = str(payload.get("unit_id", "")).strip().upper()
+                ok, msg = delete_custom_unit(uid)
+                resp = json.dumps({"ok": ok, "message": msg}, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(resp, "application/json; charset=utf-8", status=200 if ok else 400)
+            except Exception as exc:
+                self._handle_post_error(exc)
+            return
+
+        if path == "/api/select_game_dir":
+            try:
+                ok, msg, new_dir = select_and_apply_game_dir()
+                resp = json.dumps({"ok": ok, "message": msg, "game_dir": new_dir}, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(resp, "application/json; charset=utf-8", status=200 if ok else 400)
+            except Exception as exc:
+                self._handle_post_error(exc)
+            return
+
+        if path == "/api/launch_exe":
+            try:
+                content_len = int(self.headers.get("Content-Length", 0))
+                raw_body = self.rfile.read(content_len).decode("utf-8")
+                payload = json.loads(raw_body)
+                target_exe = str(payload.get("exe", "")).strip()
+                ok, msg = launch_game_executable(target_exe)
+                resp = json.dumps({"ok": ok, "message": msg}, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(resp, "application/json; charset=utf-8", status=200 if ok else 400)
+            except Exception as exc:
+                self._handle_post_error(exc)
+            return
+
+        if path == "/api/restore_backup":
+            try:
+                content_len = int(self.headers.get("Content-Length", 0))
+                raw_body = self.rfile.read(content_len).decode("utf-8")
+                payload = json.loads(raw_body)
+                folder = str(payload.get("folder", "")).strip()
+                ok, msg = perform_backup_restore(folder)
+                resp = json.dumps({"ok": ok, "message": msg}, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(resp, "application/json; charset=utf-8", status=200 if ok else 400)
+            except Exception as exc:
+                self._handle_post_error(exc)
+            return
+
+        if path == "/api/create_mod":
+            try:
+                content_len = int(self.headers.get("Content-Length", 0))
+                raw_body = self.rfile.read(content_len).decode("utf-8")
+                payload = json.loads(raw_body)
+                set_progress(True, "Упаковка изменений в архив мода...", clear_logs=True)
+                try:
+                    ok, msg = mod_manager.create_mod_package(
+                        payload.get("name", ""),
+                        payload.get("author", ""),
+                        payload.get("description", ""),
+                        root_cfg.GAME_DIR,
+                    )
+                finally:
+                    set_progress(False)
+                resp = json.dumps({"ok": ok, "message": msg}, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(resp, "application/json; charset=utf-8", status=200 if ok else 400)
+            except Exception as exc:
+                self._handle_post_error(exc)
+            return
+
+        if path == "/api/install_mod":
+            try:
+                content_len = int(self.headers.get("Content-Length", 0))
+                raw_body = self.rfile.read(content_len).decode("utf-8")
+                payload = json.loads(raw_body)
+                fname = str(payload.get("filename", "")).strip()
+                mode = str(payload.get("mode", "merge")).strip()
+                ok, msg = perform_mod_install(fname, mode)
+                resp = json.dumps({"ok": ok, "message": msg}, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(resp, "application/json; charset=utf-8", status=200 if ok else 400)
+            except Exception as exc:
+                self._handle_post_error(exc)
+            return
+
+        if path == "/api/delete_mod":
+            try:
+                content_len = int(self.headers.get("Content-Length", 0))
+                raw_body = self.rfile.read(content_len).decode("utf-8")
+                payload = json.loads(raw_body)
+                ok, msg = mod_manager.delete_mod_file(str(payload.get("filename", "")))
+                resp = json.dumps({"ok": ok, "message": msg}, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(resp, "application/json; charset=utf-8", status=200 if ok else 400)
+            except Exception as exc:
+                self._handle_post_error(exc)
+            return
+
+        self.send_error(404)
+
+def _patch_dbf_bytes(filepath, transform_fn):
+    """Безопасно модифицирует записи DBF на уровне байтов, не нарушая заголовок и маркеры 0x0D/0x1A."""
+    with open(filepath, "rb") as f:
+        buf = bytearray(f.read())
+
+    num_records = struct.unpack_from("<I", buf, 4)[0]
+    header_len = struct.unpack_from("<H", buf, 8)[0]
+    record_len = struct.unpack_from("<H", buf, 10)[0]
+
+    fields = {}
+    pos = 32
+    offset_in_rec = 1
+    while pos + 32 <= header_len and buf[pos] != 0x0D:
+        fname = buf[pos:pos + 11].split(b"\x00")[0].decode("ascii", errors="ignore").upper()
+        flen = buf[pos + 16]
+        fields[fname] = (offset_in_rec, flen)
+        offset_in_rec += flen
+        pos += 32
+
+    def read_str(rec_idx, fname):
+        off, ln = fields[fname]
+        start = header_len + rec_idx * record_len + off
+        return buf[start:start + ln].decode("cp866", errors="ignore").strip().upper()
+
+    def write_str(rec_idx, fname, val):
+        off, ln = fields[fname]
+        start = header_len + rec_idx * record_len + off
+        raw = val.lower().encode("cp866", errors="ignore")[:ln].ljust(ln, b" ")
+        buf[start:start + ln] = raw
+
+    def read_int(rec_idx, fname):
+        off, ln = fields[fname]
+        start = header_len + rec_idx * record_len + off
+        s = buf[start:start + ln].decode("ascii", errors="ignore").strip()
+        return int(s) if s.isdigit() else 0
+
+    active_rows = [i for i in range(num_records) if buf[header_len + i * record_len] != 0x2A]
+    res = transform_fn(active_rows, fields, read_str, write_str, read_int)
+
+    if header_len > 0 and header_len - 1 < len(buf):
+        buf[header_len - 1] = 0x0D
+    if not buf.endswith(b"\x1a"):
+        buf.append(0x1A)
+
+    with open(filepath, "wb") as f:
+        f.write(buf)
+    return res
+
+
+def _next_free_dbf_id(existing_ids, prefix, start_num=9000):
+    max_num = start_num
+    p_low = prefix.lower()
+    for val in existing_ids:
+        v_low = val.lower()
+        if v_low.startswith(p_low):
+            tail = v_low[len(p_low):len(p_low) + 4]
+            if tail.isdigit():
+                max_num = max(max_num, int(tail))
+    num = max_num + 1
+    while True:
+        cand = f"{p_low}{num:04d}"
+        if cand not in existing_ids:
+            existing_ids.add(cand)
+            return cand
+        num += 1
+
+
+def _parse_gold_cost(cost_str):
+    s = str(cost_str or "").strip()
+    if s.startswith("g") and len(s) >= 5 and s[1:5].isdigit():
+        return int(s[1:5])
+    return 0
+
+
+def _format_gold_cost(gold_val, orig_str=""):
+    s = str(orig_str or "").strip()
+    g = max(0, min(9999, int(gold_val)))
+    if len(s) >= 5 and s.startswith("g"):
+        return f"g{g:04d}" + s[5:]
+    return f"g{g:04d}:r0000:y0000:e0000:w0000"
+
+
+def create_leveled_unit_clone(donor_uid, target_level, custom_name=""):
+    """Создаёт копию солдата на основе донора с авто-прокачкой характеристик по GDynUpgr.DBF."""
+    d_uid = donor_uid.strip().lower()
+    gunits_rows = load_dbf_data(GUNITS_DBF)
+    donor_row = next((r for r in gunits_rows if clean_id(r.get("UNIT_ID")).lower() == d_uid), None)
+    if not donor_row:
+        return False, f"Донор {donor_uid} не найден в Gunits.dbf."
+
+    src_level = int(donor_row.get("LEVEL") or 1)
+    target_level = max(1, min(10, int(target_level)))
+    delta = target_level - src_level
+
+    gdyn_rows = load_dbf_data(os.path.join(DBF_DIR, "GDynUpgr.DBF"))
+    dyn_map = {clean_id(r.get("UPGRADE_ID")).lower(): r for r in gdyn_rows if clean_id(r.get("UPGRADE_ID"))}
+    u1 = dyn_map.get(clean_id(donor_row.get("DYN_UPG1")).lower(), {})
+    u2 = dyn_map.get(clean_id(donor_row.get("DYN_UPG2")).lower(), {}) or u1
+    upg_lv = int(donor_row.get("DYN_UPG_LV") or 10)
+
+    def calc_bonus(col):
+        if delta == 0:
+            return 0
+        total = 0
+        step = 1 if delta > 0 else -1
+        for lv in range(src_level + step, target_level + step, step):
+            ref = u1 if lv <= upg_lv else u2
+            raw_val = ref.get(col)
+            if isinstance(raw_val, str) and ":" in raw_val:
+                num_val = _parse_gold_cost(raw_val)
+            else:
+                try:
+                    num_val = int(raw_val or 0)
+                except (ValueError, TypeError):
+                    num_val = 0
+            total += num_val * step
+        return total
+
+    tglobal_rows = load_dbf_data(TGLOBAL_DBF)
+    txt_map = {clean_id(r.get("TXT_ID")).lower(): str(r.get("TEXT", "")).strip() for r in tglobal_rows if clean_id(r.get("TXT_ID"))}
+    existing_txt_ids = set(txt_map.keys())
+    existing_unit_ids = {clean_id(r.get("UNIT_ID")).lower() for r in gunits_rows if clean_id(r.get("UNIT_ID"))}
+
+    gattacks_rows = load_dbf_data(GATTACKS_DBF)
+    existing_att_ids = {clean_id(r.get("ATT_ID")).lower() for r in gattacks_rows if clean_id(r.get("ATT_ID"))}
+
+    base_name = custom_name if custom_name else txt_map.get(clean_id(donor_row.get("NAME_TXT")).lower(), donor_uid)
+    base_desc = txt_map.get(clean_id(donor_row.get("DESC_TXT")).lower(), "")
+
+    new_name_txt = _next_free_dbf_id(existing_txt_ids, "x000tg")
+    new_desc_txt = _next_free_dbf_id(existing_txt_ids, "x000tg")
+    new_unit_id = _next_free_dbf_id(existing_unit_ids, "g000uu")
+
+    root_cfg.init_paths(os.path.dirname(DBF_DIR))
+
+    # 1. Записываем имя и описание в Tglobal.dbf
+    t_glob = dbf.Table(TGLOBAL_DBF, codepage="cp866")
+    t_glob.open(mode=dbf.READ_WRITE)
+    t_glob.append({"TXT_ID": new_name_txt, "TEXT": base_name, "VERIFIED": False, "CONTEXT": ""})
+    t_glob.append({"TXT_ID": new_desc_txt, "TEXT": base_desc, "VERIFIED": False, "CONTEXT": ""})
+    t_glob.close()
+    root_cfg.ensure_dbf_integrity(TGLOBAL_DBF)
+
+    # 2. Если у юнита растут статы атак — клонируем атаки с прибавкой
+    dmg_bonus = calc_bonus("DAMAGE")
+    heal_bonus = calc_bonus("HEAL")
+    pow_bonus = calc_bonus("POWER")
+    init_bonus = calc_bonus("INITIATIVE")
+
+    def clone_attack_if_needed(att_id_raw):
+        aid = clean_id(att_id_raw).lower()
+        if not aid or aid == "g000000000":
+            return "g000000000"
+        if dmg_bonus == 0 and heal_bonus == 0 and pow_bonus == 0 and init_bonus == 0:
+            return aid
+        t_att = dbf.Table(GATTACKS_DBF, codepage="cp866")
+        t_att.open(mode=dbf.READ_WRITE)
+        src_rec = next((r for r in t_att if str(r["ATT_ID"]).strip().lower() == aid), None)
+        if not src_rec:
+            t_att.close()
+            return aid
+        new_aid = _next_free_dbf_id(existing_att_ids, "g000aa")
+        att_data = {f: src_rec[f] for f in t_att.field_names}
+        att_data["ATT_ID"] = new_aid
+        if int(att_data.get("QTY_DAM") or 0) > 0:
+            att_data["QTY_DAM"] = max(1, min(300, int(att_data["QTY_DAM"]) + dmg_bonus))
+        if int(att_data.get("QTY_HEAL") or 0) > 0:
+            att_data["QTY_HEAL"] = max(1, min(300, int(att_data["QTY_HEAL"]) + heal_bonus))
+        if att_data.get("POWER") is not None:
+            att_data["POWER"] = max(10, min(100, int(att_data["POWER"]) + pow_bonus))
+        if att_data.get("INITIATIVE") is not None:
+            att_data["INITIATIVE"] = max(1, min(99, int(att_data["INITIATIVE"]) + init_bonus))
+        t_att.append(att_data)
+        t_att.close()
+        root_cfg.ensure_dbf_integrity(GATTACKS_DBF)
+        return new_aid
+
+    new_att1 = clone_attack_if_needed(donor_row.get("ATTACK_ID"))
+    new_att2 = clone_attack_if_needed(donor_row.get("ATTACK2_ID"))
+
+    # 3. Создаём новую запись юнита в Gunits.dbf
+    t_units = dbf.Table(GUNITS_DBF, codepage="cp866")
+    t_units.open(mode=dbf.READ_WRITE)
+    src_u_rec = next((r for r in t_units if str(r["UNIT_ID"]).strip().lower() == d_uid), None)
+    unit_data = {f: src_u_rec[f] for f in t_units.field_names}
+
+    old_hp = max(1, int(unit_data.get("HIT_POINT") or 1))
+    new_hp = max(1, min(9999, old_hp + calc_bonus("HIT_POINT")))
+    new_armor = max(0, min(90, int(unit_data.get("ARMOR") or 0) + calc_bonus("ARMOR")))
+    hp_ratio = new_hp / old_hp
+
+    old_xp_next = int(unit_data.get("XP_NEXT") or 0)
+    new_xp_next = max(50, min(9999, old_xp_next + calc_bonus("XP_NEXT"))) if old_xp_next > 0 else old_xp_next
+    old_xp_kill = int(unit_data.get("XP_KILLED") or 0)
+    xp_k_bonus = calc_bonus("XP_KILLED")
+    new_xp_kill = max(10, min(9999, old_xp_kill + xp_k_bonus)) if xp_k_bonus != 0 else max(10, int(old_xp_kill * hp_ratio))
+
+    old_gold = _parse_gold_cost(unit_data.get("ENROLL_C"))
+    new_gold = max(10, int(old_gold * hp_ratio)) if old_gold > 0 else 0
+
+    rev_gold = _parse_gold_cost(unit_data.get("REVIVE_C"))
+    rev_bonus = calc_bonus("REVIVE_C")
+    new_rev_gold = max(10, rev_gold + rev_bonus) if rev_bonus != 0 else (max(10, int(rev_gold * hp_ratio)) if rev_gold > 0 else 0)
+
+    heal_gold = _parse_gold_cost(unit_data.get("HEAL_C"))
+    heal_c_bonus = calc_bonus("HEAL_C")
+    new_heal_gold = max(5, heal_gold + heal_c_bonus) if heal_c_bonus != 0 else (max(5, int(heal_gold * hp_ratio)) if heal_gold > 0 else 0)
+
+    # Сохраняем графику (BASE_UNIT) от исходного донора
+    donor_base = clean_id(unit_data.get("BASE_UNIT")).lower()
+    gfx_base = donor_base if (donor_base and donor_base != "g000000000") else d_uid
+
+    unit_data.update({
+        "UNIT_ID": new_unit_id,
+        "NAME_TXT": new_name_txt,
+        "DESC_TXT": new_desc_txt,
+        "BASE_UNIT": gfx_base,
+        "LEVEL": target_level,
+        "HIT_POINT": new_hp,
+        "ARMOR": new_armor,
+        "XP_NEXT": new_xp_next,
+        "XP_KILLED": new_xp_kill,
+        "ENROLL_C": _format_gold_cost(new_gold, unit_data.get("ENROLL_C")) if old_gold > 0 else unit_data.get("ENROLL_C"),
+        "REVIVE_C": _format_gold_cost(new_rev_gold, unit_data.get("REVIVE_C")) if rev_gold > 0 else unit_data.get("REVIVE_C"),
+        "HEAL_C": _format_gold_cost(new_heal_gold, unit_data.get("HEAL_C")) if heal_gold > 0 else unit_data.get("HEAL_C"),
+        "ATTACK_ID": new_att1,
+        "ATTACK2_ID": new_att2,
+        "PREV_ID": "g000000000",
+        "UPGRADE_B": "g000000000",
+        "ENROLL_B": "g000000000",
+    })
+    t_units.append(unit_data)
+    t_units.close()
+    root_cfg.ensure_dbf_integrity(GUNITS_DBF)
+
+    # 4. Копируем иммунитеты/стойкости донора в Gimmu.dbf (и GimmuC.dbf, если есть)
+    for immu_name in ("Gimmu.dbf", "GimmuC.dbf"):
+        immu_path = os.path.join(DBF_DIR, immu_name)
+        if os.path.exists(immu_path):
+            t_im = dbf.Table(immu_path, codepage="cp866")
+            t_im.open(mode=dbf.READ_WRITE)
+            to_copy = [{f: r[f] for f in t_im.field_names} for r in t_im if str(r["UNIT_ID"]).strip().lower() == d_uid]
+            for item in to_copy:
+                item["UNIT_ID"] = new_unit_id
+                t_im.append(item)
+            t_im.close()
+            if to_copy:
+                root_cfg.ensure_dbf_integrity(immu_path)
+
+    return True, new_unit_id.upper()
+
+
+def apply_building_unit_change(bid, new_uid, target_uid=""):
+    """Точная копия проверенного алгоритма замены в ветке из balance_tab.py."""
+    if not new_uid or (not bid and not target_uid):
+        return False, "Не указан ID здания или юнита."
+
+    old_id = bid.lower()
+    t_uid = target_uid.lower()
+    new_id = new_uid.lower()
+
+    root_cfg.init_paths(os.path.dirname(DBF_DIR))
+    snap = root_cfg.make_snapshot("Редактирование дерева прогресса", f"Здание {bid}: {target_uid.upper() or 'слот'} → {new_id.upper()}")
+
+    table = dbf.Table(GUNITS_DBF, codepage="cp866")
+    table.open(mode=dbf.READ_WRITE)
+    all_recs = list(table)
+
+    if t_uid:
+        old_rec = next((r for r in all_recs if str(r["UNIT_ID"]).strip().lower() == t_uid), None)
+    else:
+        old_rec = next(
+            (
+                r for r in all_recs
+                if str(r["UPGRADE_B"]).strip().lower() == old_id
+                or str(r["ENROLL_B"]).strip().lower() == old_id
+            ),
+            None,
+        )
+    new_rec = next((r for r in all_recs if str(r["UNIT_ID"]).strip().lower() == new_id), None)
+
+    if not old_rec or not new_rec:
+        table.close()
+        return False, "Не найден текущий или выбранный юнит в Gunits.dbf."
+
+    new_cat = int(new_rec["UNIT_CAT"] if new_rec["UNIT_CAT"] is not None else -1)
+    new_lcat = new_rec["LEADER_CAT"]
+    has_lcat = (new_lcat is not None and str(new_lcat).strip() not in ("", "0", "None"))
+    if new_cat != 0 or has_lcat:
+        table.close()
+        return False, "Защита от вылета: в ветку прокачки можно ставить только обычных солдат (без категории)!"
+
+    old_is_small = old_rec["SIZE_SMALL"] in (True, "T", 1)
+    new_is_small = new_rec["SIZE_SMALL"] in (True, "T", 1)
+    if old_is_small != new_is_small:
+        table.close()
+        size_lbl = "1 клетку (малого)" if old_is_small else "2 клетки (большого)"
+        return False, f"Защита от вылета: в это здание можно поставить только юнита на {size_lbl}!"
+
+    real_old_id = str(old_rec["UNIT_ID"]).strip().lower()
+    if real_old_id == new_id:
+        table.close()
+        return True, "Этот юнит уже назначен в данное здание."
+
+    # Проверяем, не закреплён ли уже выбранный юнит за другим зданием столицы
+    busy_build_uids = {
+        str(r["PREV_ID"]).strip().lower()
+        for r in all_recs
+        if str(r["PREV_ID"]).strip().lower() not in ("", "g000000000")
+    }
+    gbuild_rows = load_dbf_data(os.path.join(DBF_DIR, "Gbuild.DBF"))
+    for br in gbuild_rows:
+        bu = clean_id(br.get("UNIT_ID")).lower()
+        if bu and bu != "g000000000":
+            busy_build_uids.add(bu)
+    if new_id in busy_build_uids:
+        table.close()
+        return False, f"Юнит {new_id.upper()} уже закреплён за другой постройкой! Выберите другого юнита или создайте его клона."
+
+    old_race = str(old_rec["RACE_ID"]).strip()
+    old_subrace = old_rec["SUBRACE"]
+    old_level = old_rec["LEVEL"]
+    old_prev = str(old_rec["PREV_ID"]).strip()
+    old_upgrade = str(old_rec["UPGRADE_B"]).strip()
+    old_enroll = str(old_rec["ENROLL_B"]).strip()
+    old_branch = old_rec["BRANCH"]
+    old_revive = str(old_rec["REVIVE_C"]).strip()
+    old_cost = str(old_rec["ENROLL_C"]).strip()
+
+    dbf.write(
+        new_rec,
+        RACE_ID=old_race,
+        SUBRACE=old_subrace,
+        LEVEL=old_level,
+        PREV_ID=old_prev,
+        UPGRADE_B=old_upgrade,
+        ENROLL_B=old_enroll,
+        BRANCH=old_branch,
+        UNIT_CAT=old_rec["UNIT_CAT"],
+        ENROLL_C=old_cost,
+        REVIVE_C=old_revive,
+    )
+
+    dbf.write(old_rec, PREV_ID="g000000000", UPGRADE_B="g000000000", ENROLL_B="g000000000", LEVEL=1)
+
+    for r in all_recs:
+        if str(r["PREV_ID"]).strip().lower() == real_old_id:
+            dbf.write(r, PREV_ID=new_id)
+
+    table.close()
+    root_cfg.ensure_dbf_integrity(GUNITS_DBF)
+
+    grace_path = os.path.join(DBF_DIR, "GRace.dbf")
+    if os.path.exists(grace_path):
+        table_grace = dbf.Table(grace_path, codepage="cp866")
+        table_grace.open(mode=dbf.READ_WRITE)
+        for record in table_grace:
+            for field in table_grace.field_names:
+                if field != "RACE_ID":
+                    val = str(record[field]).strip().lower()
+                    if val == new_id:
+                        dbf.write(record, **{field: "g000000000"})
+                    elif val == real_old_id:
+                        dbf.write(record, **{field: new_id})
+        table_grace.close()
+        root_cfg.ensure_dbf_integrity(grace_path)
+
+    build_units_metadata()
+    build_capitals_html()
+    return True, f"Ветка прокачки обновлена! Бэкап: {snap['folder']}"
+
+
+def _find_working_uid_in_archive(archive_path, candidate_uids):
+    """Возвращает первый UID из candidate_uids, который реально присутствует в файле .ff / .wdt / .wdb."""
+    if not archive_path or not os.path.exists(archive_path):
+        return ""
+    try:
+        if archive_path.lower().endswith(".wdt"):
+            from pathlib import Path
+            wdt = clone_everywhere_mod.BattleWdtHandler(Path(archive_path))
+            for uid in candidate_uids:
+                u = str(uid or "").strip().upper()
+                if u and u != "G000000000" and u in wdt.units:
+                    return u
+            return ""
+
+        with open(archive_path, "rb") as f:
+            raw_upper = f.read().upper()
+        for uid in candidate_uids:
+            u = str(uid or "").strip().upper()
+            if u and u != "G000000000" and u.encode("ascii") in raw_upper:
+                return u
+    except Exception:
+        pass
+    return ""
+
+
+def _resolve_donor_assets(gunits_rows, preferred_uid, fallback_uid="", is_leader=False, race_id=""):
+    """Подбирает реально существующие в архивах ID доноров для iso, battle, face, battle_wdt и midgard_wdb."""
+    u_pref = str(preferred_uid or "").strip().upper()
+    u_fall = str(fallback_uid or "").strip().upper()
+
+    tglobal_rows = load_dbf_data(TGLOBAL_DBF)
+    txt_by_id = {
+        clean_id(r.get("TXT_ID")).upper(): str(r.get("TEXT", "")).strip()
+        for r in tglobal_rows
+        if clean_id(r.get("TXT_ID"))
+    }
+
+    def _get_chain(start_u):
+        chain = []
+        cur = start_u
+        visited = set()
+        while cur and cur != "G000000000" and cur not in visited:
+            visited.add(cur)
+            chain.append(cur)
+            row = next((r for r in gunits_rows if clean_id(r.get("UNIT_ID")).upper() == cur), None)
+            cur = clean_id(row.get("BASE_UNIT")).upper() if row else ""
+        return chain
+
+    cands = _get_chain(u_pref)
+    for x in _get_chain(u_fall):
+        if x not in cands:
+            cands.append(x)
+
+    # Ищем всех юнитов с точно таким же текстовым именем в Tglobal.dbf (не по TXT_ID, а по самой строке TEXT)
+    target_texts = set()
+    for cid in list(cands):
+        row = next((r for r in gunits_rows if clean_id(r.get("UNIT_ID")).upper() == cid), None)
+        if row:
+            n_tid = clean_id(row.get("NAME_TXT")).upper()
+            raw_txt = txt_by_id.get(n_tid, "").strip().lower()
+            if raw_txt:
+                target_texts.add(raw_txt)
+
+    if target_texts:
+        for r in gunits_rows:
+            other_uid = clean_id(r.get("UNIT_ID")).upper()
+            if not other_uid or other_uid == "G000000000" or other_uid in cands:
+                continue
+            other_tid = clean_id(r.get("NAME_TXT")).upper()
+            other_txt = txt_by_id.get(other_tid, "").strip().lower()
+            if other_txt and other_txt in target_texts:
+                cands.append(other_uid)
+                for b_sub in _get_chain(other_uid):
+                    if b_sub not in cands:
+                        cands.append(b_sub)
+
+    if is_leader:
+        race_fallbacks = {
+            "G000RR0000": "G000UU0007",
+            "G000RR0001": "G000UU0051",
+            "G000RR0002": "G000UU0030",
+            "G000RR0003": "G000UU0073",
+            "G000RR0005": "G000UU8007",
+        }
+        rf = race_fallbacks.get(str(race_id or "").upper(), "G000UU0007")
+        if rf not in cands:
+            cands.append(rf)
+        if "G000UU0007" not in cands:
+            cands.append("G000UU0007")
+
+    first_cand = next(iter(cands), "")
+    iso_u = _find_working_uid_in_archive(ISOUNIT_FF, cands) or first_cand or "G000UU0007"
+    bat_u = _find_working_uid_in_archive(BATUNITS_FF, cands) or first_cand or "G000UU0001"
+    face_u = _find_working_uid_in_archive(FACES_FF, cands) or first_cand or "G000UU0001"
+    wdt_u = _find_working_uid_in_archive(os.path.join(os.path.dirname(IMGS_DIR), "Sounds", "Battle.wdt"), cands) or first_cand
+    wdb_u = _find_working_uid_in_archive(MIDGARD_WDB, cands) or first_cand
+    return {
+        "iso": iso_u,
+        "battle": bat_u,
+        "face": face_u,
+        "sound_wdt": wdt_u,
+        "sound_wdb": wdb_u,
+        "sound_fallbacks": cands,
+    }
+
+
+def apply_race_leader_change(race_id, slot_field, old_uid, new_uid, auto_clone=False, custom_name=""):
+    """Заменяет одного из 4 лидеров расы в GRace.dbf и переносит способности лидера в GLabi.dbf."""
+    if not race_id or slot_field not in ("LEADER_1", "LEADER_2", "LEADER_3", "LEADER_4") or not new_uid:
+        return False, "Некорректные параметры замены лидера."
+
+    gunits_rows = load_dbf_data(GUNITS_DBF)
+    src_row = next((r for r in gunits_rows if clean_id(r.get("UNIT_ID")).upper() == new_uid), None)
+    if not src_row:
+        return False, f"Юнит {new_uid} не найден в Gunits.dbf."
+    if int(src_row.get("UNIT_CAT") or 0) != 2:
+        return False, "В слот лидера столицы можно поставить только юнита категории «2 - Лидер/Герой»!"
+    if src_row.get("WATER_ONLY") in (True, "T", "t", 1):
+        return False, "Водного лидера (WATER_ONLY) нельзя назначить лидером столицы — это приведёт к вылету игры!"
+
+    if not auto_clone:
+        grace_rows = load_dbf_data(os.path.join(DBF_DIR, "GRace.dbf"))
+        for gr in grace_rows:
+            for lf in ("LEADER_1", "LEADER_2", "LEADER_3", "LEADER_4"):
+                if clean_id(gr.get(lf)).upper() == new_uid:
+                    return False, f"Лидер {new_uid} уже присутствует в найме столицы! Выберите другого лидера."
+
+    root_cfg.init_paths(os.path.dirname(DBF_DIR))
+    set_progress(True, "Замена лидера столицы (GRace + GLabi)...", clear_logs=True)
+    snap = root_cfg.make_snapshot("Замена лидера столицы", f"{race_id} [{slot_field}]: {old_uid} → {new_uid}")
+
+    try:
+        final_uid = new_uid.lower()
+
+        if auto_clone:
+            tglobal_rows = load_dbf_data(TGLOBAL_DBF)
+            txt_map = {clean_id(r.get("TXT_ID")).lower(): str(r.get("TEXT", "")).strip() for r in tglobal_rows if clean_id(r.get("TXT_ID"))}
+            existing_txt_ids = set(txt_map.keys())
+            existing_unit_ids = {clean_id(r.get("UNIT_ID")).lower() for r in gunits_rows if clean_id(r.get("UNIT_ID"))}
+
+            clone_title = custom_name if custom_name else txt_map.get(clean_id(src_row.get("NAME_TXT")).lower(), new_uid)
+            clone_desc = txt_map.get(clean_id(src_row.get("DESC_TXT")).lower(), "")
+
+            new_name_txt = _next_free_dbf_id(existing_txt_ids, "x000tg")
+            new_desc_txt = _next_free_dbf_id(existing_txt_ids, "x000tg")
+            final_uid = _next_free_dbf_id(existing_unit_ids, "g000uu")
+
+            t_glob = dbf.Table(TGLOBAL_DBF, codepage="cp866")
+            t_glob.open(mode=dbf.READ_WRITE)
+            t_glob.append({"TXT_ID": new_name_txt, "TEXT": clone_title, "VERIFIED": False, "CONTEXT": ""})
+            t_glob.append({"TXT_ID": new_desc_txt, "TEXT": clone_desc, "VERIFIED": False, "CONTEXT": ""})
+            t_glob.close()
+            root_cfg.ensure_dbf_integrity(TGLOBAL_DBF)
+
+            t_units = dbf.Table(GUNITS_DBF, codepage="cp866")
+            t_units.open(mode=dbf.READ_WRITE)
+            u_rec = next((r for r in t_units if str(r["UNIT_ID"]).strip().lower() == new_uid.lower()), None)
+            u_data = {f: u_rec[f] for f in t_units.field_names}
+
+            # Гарантируем валидные LEADER_CAT, ABIL_TXT, MOVE, SCOUT и LEADERSHIP для лидера столицы
+            lcat_val = int(u_data.get("LEADER_CAT") or 0)
+            if lcat_val not in (1, 2, 3, 4):
+                lcat_val = 1
+            abil_val = clean_id(u_data.get("ABIL_TXT")).lower()
+            if not abil_val or abil_val == "g000000000":
+                donor_ldr = next(
+                    (
+                        r for r in gunits_rows
+                        if int(r.get("UNIT_CAT") or 0) == 2
+                        and int(r.get("LEADER_CAT") or 0) == lcat_val
+                        and clean_id(r.get("ABIL_TXT")).lower() not in ("", "g000000000")
+                    ),
+                    None,
+                )
+                abil_val = clean_id(donor_ldr.get("ABIL_TXT")).lower() if donor_ldr else "x000tg0013"
+
+            is_small_l = bool(u_data.get("SIZE_SMALL") in (True, "T", 1))
+            min_lead_l = 1 if is_small_l else 2
+
+            u_data.update({
+                "UNIT_ID": final_uid,
+                "NAME_TXT": new_name_txt,
+                "DESC_TXT": new_desc_txt,
+                "ABIL_TXT": abil_val,
+                "RACE_ID": race_id.lower(),
+                "BASE_UNIT": final_uid,
+                "UNIT_CAT": 2,
+                "LEADER_CAT": lcat_val,
+                "BRANCH": 5,
+                "LEADERSHIP": max(min_lead_l, int(u_data.get("LEADERSHIP") or 3)),
+                "MOVE": max(1, int(u_data.get("MOVE") or 20)),
+                "SCOUT": max(0, int(u_data.get("SCOUT") or 4)),
+            })
+            t_units.append(u_data)
+            t_units.close()
+            root_cfg.ensure_dbf_integrity(GUNITS_DBF)
+
+            resolved = _resolve_donor_assets(gunits_rows, new_uid.upper(), "", is_leader=True, race_id=race_id)
+            game_root = os.path.dirname(DBF_DIR)
+            clone_everywhere_mod.clone_unit_everywhere(game_root, [{
+                "target": final_uid.upper(),
+                "sound": resolved["sound_wdt"],
+                "sound_wdb": resolved["sound_wdb"],
+                "sound_fallbacks": resolved["sound_fallbacks"],
+                "iso": resolved["iso"],
+                "battle": resolved["battle"],
+                "face": resolved["face"],
+            }])
+        else:
+            t_units = dbf.Table(GUNITS_DBF, codepage="cp866")
+            t_units.open(mode=dbf.READ_WRITE)
+            u_rec = next((r for r in t_units if str(r["UNIT_ID"]).strip().lower() == final_uid), None)
+            if u_rec:
+                dbf.write(u_rec, RACE_ID=race_id.lower(), BRANCH=5)
+            t_units.close()
+            root_cfg.ensure_dbf_integrity(GUNITS_DBF)
+
+        grace_path = os.path.join(DBF_DIR, "GRace.dbf")
+        if not os.path.exists(grace_path):
+            return False, "Файл GRace.dbf не найден."
+        t_gr = dbf.Table(grace_path, codepage="cp866")
+        t_gr.open(mode=dbf.READ_WRITE)
+        updated_grace = False
+        for rec in t_gr:
+            if str(rec["RACE_ID"]).strip().upper() == race_id:
+                dbf.write(rec, **{slot_field: final_uid})
+                updated_grace = True
+                break
+        t_gr.close()
+        root_cfg.ensure_dbf_integrity(grace_path)
+        if not updated_grace:
+            return False, f"Раса {race_id} не найдена в GRace.dbf."
+
+        glabi_path = None
+        for fn in os.listdir(DBF_DIR):
+            if fn.lower() == "glabi.dbf":
+                glabi_path = os.path.join(DBF_DIR, fn)
+                break
+        if glabi_path and os.path.exists(glabi_path) and old_uid and old_uid != "G000000000":
+            old_low = old_uid.lower()
+            if old_low != final_uid:
+                t_gl = dbf.Table(glabi_path, codepage="cp866")
+                t_gl.open(mode=dbf.READ_WRITE)
+                has_del = False
+                for rec in t_gl:
+                    if str(rec["UNIT_ID"]).strip().lower() == final_uid:
+                        dbf.delete(rec)
+                        has_del = True
+                if has_del:
+                    t_gl.pack()
+                perks_to_copy = [
+                    {fn: rec[fn] for fn in t_gl.field_names}
+                    for rec in t_gl
+                    if str(rec["UNIT_ID"]).strip().lower() == old_low
+                ]
+                if not perks_to_copy:
+                    fallback_ldr = next(
+                        (
+                            clean_id(r.get("UNIT_ID")).lower()
+                            for r in gunits_rows
+                            if int(r.get("UNIT_CAT") or 0) == 2
+                            and clean_id(r.get("RACE_ID")).upper() == race_id
+                        ),
+                        "g000uu0007",
+                    )
+                    perks_to_copy = [
+                        {fn: rec[fn] for fn in t_gl.field_names}
+                        for rec in t_gl
+                        if str(rec["UNIT_ID"]).strip().lower() == fallback_ldr
+                    ]
+                seen_abilities = set()
+                abi_col = next((fn for fn in t_gl.field_names if fn.upper() in ("L_ABILITY", "ABILITY_ID", "ABI_ID")), None)
+                for perk_row in perks_to_copy:
+                    # Пропускаем пустые записи и дубликаты в L_ABILITY, иначе игра вылетает
+                    if abi_col:
+                        abi_val = str(perk_row.get(abi_col) or "").strip().upper()
+                        if not abi_val or abi_val in ("NONE", "G000000000") or abi_val in seen_abilities:
+                            continue
+                        seen_abilities.add(abi_val)
+                    else:
+                        non_empty = [str(v).strip() for k, v in perk_row.items() if k.upper() != "UNIT_ID" and v is not None and str(v).strip() != ""]
+                        if not non_empty:
+                            continue
+                    perk_row["UNIT_ID"] = final_uid
+                    t_gl.append(perk_row)
+                t_gl.close()
+                root_cfg.ensure_dbf_integrity(glabi_path)
+
+        import parsers as parsers_mod
+        parsers_mod.CAPITAL_MEDIA_CACHE["face_path"] = ""
+        image_cache.clear()
+        RES.portraits_map.clear()
+        RES.events_raw.clear()
+        RES.bat_raw.clear()
+        RES.bat_slices.clear()
+        RES.voices_raw.clear()
+        RES.get_battle_media.cache_clear()
+        RES.build_indexes()
+        build_units_metadata()
+        return True, f"Лидер столицы обновлён ({final_uid.upper()})! Бэкап: {snap['folder']}"
+    finally:
+        set_progress(False)
+
+
+def apply_building_text_change(bid, new_title, new_desc):
+    """Безопасно обновляет название и описание постройки в Tglobal.dbf."""
+    if not bid or not new_title:
+        return False, "Название здания не может быть пустым."
+
+    gbuild_rows = load_dbf_data(GBUILD_DBF)
+    bld_rec = next((r for r in gbuild_rows if clean_id(r.get("BUILD_ID")).upper() == bid), None)
+    if not bld_rec:
+        return False, f"Постройка {bid} не найдена в Gbuild.dbf."
+
+    name_txt_id = clean_id(bld_rec.get("NAME_TXT")).lower()
+    desc_txt_id = clean_id(bld_rec.get("DESC_TXT")).lower()
+
+    root_cfg.init_paths(os.path.dirname(DBF_DIR))
+    snap = root_cfg.make_snapshot("Редактирование здания столицы", f"{bid}: «{new_title}»")
+
+    t_glob = dbf.Table(TGLOBAL_DBF, codepage="cp866")
+    t_glob.open(mode=dbf.READ_WRITE)
+    updated_name = False
+    updated_desc = False
+    for rec in t_glob:
+        tid = str(rec["TXT_ID"]).strip().lower()
+        if tid == name_txt_id:
+            dbf.write(rec, TEXT=new_title)
+            updated_name = True
+        elif tid == desc_txt_id:
+            dbf.write(rec, TEXT=new_desc)
+            updated_desc = True
+        if updated_name and updated_desc:
+            break
+    t_glob.close()
+    root_cfg.ensure_dbf_integrity(TGLOBAL_DBF)
+
+    build_units_metadata()
+    build_capitals_html()
+    return True, f"Текст постройки сохранён! Бэкап: {snap['folder']}"
+
+
+def save_edited_unit(payload):
+    """Сохраняет все изменения юнита: mode='overwrite' (оригинал) или mode='clone' (клон)."""
+    mode = payload.get("mode", "clone")
+    src_uid = str(payload.get("unit_id", "")).strip().lower()
+    new_name = str(payload.get("name", "")).strip()
+    new_desc = str(payload.get("desc", "")).strip()
+    new_level = max(1, min(10, int(payload.get("level") or 1)))
+    new_xp_next = max(0, min(99999, int(payload.get("xp_next") or 0)))
+    new_hp = max(1, min(9999, int(payload.get("hp") or 1)))
+    new_armor = max(0, min(90, int(payload.get("armor") or 0)))
+    immu_map_in = payload.get("immu_map") or {}
+    leader_in = payload.get("leader_stats") or {}
+    attacks_in = payload.get("attacks") or []
+    adv_dbf = payload.get("adv_dbf") or {}
+    cap_ctx = payload.get("capital_context")
+    if adv_dbf:
+        mode = "clone"  # В расширенном режиме всегда создаём клона, чтобы не портить доноров
+
+    if not src_uid or not new_name:
+        return False, "Не указан ID или имя юнита.", ""
+
+    gunits_rows = load_dbf_data(GUNITS_DBF)
+    src_row = next((r for r in gunits_rows if clean_id(r.get("UNIT_ID")).lower() == src_uid), None)
+    if not src_row:
+        return False, f"Юнит {src_uid.upper()} не найден в базе.", ""
+
+    root_cfg.init_paths(os.path.dirname(DBF_DIR))
+    is_brand_new = bool(payload.get("is_new_unit"))
+    if mode == "overwrite":
+        action_label = "Правка характеристик юнита"
+        action_desc = f"«{new_name}» ({src_uid.upper()})"
+    elif is_brand_new:
+        action_label = "Создание нового юнита"
+        action_desc = f"«{new_name}» (база: {src_uid.upper()})"
+    else:
+        action_label = "Клонирование юнита"
+        action_desc = f"«{new_name}» (клон от {src_uid.upper()})"
+    set_progress(True, f"Сохранение юнита «{new_name}»...", clear_logs=True)
+    print(f"Создаём резервную копию ({action_label})...")
+    snap = root_cfg.make_snapshot(action_label, action_desc)
+
+    tglobal_rows = load_dbf_data(TGLOBAL_DBF)
+    existing_txt_ids = {clean_id(r.get("TXT_ID")).lower() for r in tglobal_rows if clean_id(r.get("TXT_ID"))}
+    existing_unit_ids = {clean_id(r.get("UNIT_ID")).lower() for r in gunits_rows if clean_id(r.get("UNIT_ID"))}
+    gattacks_rows = load_dbf_data(GATTACKS_DBF)
+    existing_att_ids = {clean_id(r.get("ATT_ID")).lower() for r in gattacks_rows if clean_id(r.get("ATT_ID"))}
+
+    # 1. Тексты (Tglobal.dbf)
+    t_glob = dbf.Table(TGLOBAL_DBF, codepage="cp866")
+    t_glob.open(mode=dbf.READ_WRITE)
+    if mode == "overwrite":
+        n_tid = clean_id(src_row.get("NAME_TXT")).lower()
+        d_tid = clean_id(src_row.get("DESC_TXT")).lower()
+        for rec in t_glob:
+            tid = str(rec["TXT_ID"]).strip().lower()
+            if tid == n_tid:
+                dbf.write(rec, TEXT=new_name)
+            elif tid == d_tid:
+                dbf.write(rec, TEXT=new_desc)
+    else:
+        n_tid = _next_free_dbf_id(existing_txt_ids, "x000tg")
+        d_tid = _next_free_dbf_id(existing_txt_ids, "x000tg")
+        t_glob.append({"TXT_ID": n_tid, "TEXT": new_name, "VERIFIED": False, "CONTEXT": ""})
+        t_glob.append({"TXT_ID": d_tid, "TEXT": new_desc, "VERIFIED": False, "CONTEXT": ""})
+    t_glob.close()
+    root_cfg.ensure_dbf_integrity(TGLOBAL_DBF)
+
+    # 2. Атаки (Gattacks.dbf)
+    final_att_ids = ["g000000000", "g000000000"]
+    t_att = dbf.Table(GATTACKS_DBF, codepage="cp866")
+    t_att.open(mode=dbf.READ_WRITE)
+    att_recs = list(t_att)
+    for idx, a_edit in enumerate(attacks_in[:2]):
+        if not isinstance(a_edit, dict):
+            continue
+        orig_aid = str(a_edit.get("id") or "").strip().lower()
+        if not orig_aid or orig_aid == "g000000000":
+            continue
+        src_a = next((r for r in att_recs if str(r["ATT_ID"]).strip().lower() == orig_aid), None)
+        if not src_a:
+            continue
+        new_pwr = max(1, min(100, int(a_edit.get("power_num") or 80)))
+        new_val = max(0, min(300, int(a_edit.get("val_num") or 0)))
+        new_init = max(1, min(99, int(a_edit.get("initiative") or 50)))
+        new_src = max(0, min(7, int(a_edit.get("source_id") if a_edit.get("source_id") is not None else (src_a["SOURCE"] or 0))))
+        new_rch = max(1, min(3, int(a_edit.get("reach_id") if a_edit.get("reach_id") is not None else (src_a["REACH"] or 3))))
+        is_heal = (a_edit.get("val_label") == "Лечение")
+
+        if mode == "overwrite":
+            dbf.write(
+                src_a,
+                POWER=new_pwr,
+                INITIATIVE=new_init,
+                SOURCE=new_src,
+                REACH=new_rch,
+                QTY_HEAL=new_val if is_heal else 0,
+                QTY_DAM=0 if is_heal else new_val,
+            )
+            final_att_ids[idx] = orig_aid
+        else:
+            new_aid = _next_free_dbf_id(existing_att_ids, "g000aa")
+            att_data = {f: src_a[f] for f in t_att.field_names}
+            att_data["ATT_ID"] = new_aid
+            att_data["POWER"] = new_pwr
+            att_data["INITIATIVE"] = new_init
+            att_data["SOURCE"] = new_src
+            att_data["REACH"] = new_rch
+            att_data["QTY_HEAL"] = new_val if is_heal else 0
+            att_data["QTY_DAM"] = 0 if is_heal else new_val
+
+            custom_atk_name = str(a_edit.get("name") or "").strip()
+            if custom_atk_name:
+                atk_txt_id = _next_free_dbf_id(existing_txt_ids, "x000tg")
+                t_g2 = dbf.Table(TGLOBAL_DBF, codepage="cp866")
+                t_g2.open(mode=dbf.READ_WRITE)
+                t_g2.append({"TXT_ID": atk_txt_id, "TEXT": custom_atk_name, "VERIFIED": False, "CONTEXT": ""})
+                t_g2.close()
+                root_cfg.ensure_dbf_integrity(TGLOBAL_DBF)
+                att_data["NAME_TXT"] = atk_txt_id
+
+            if "CLASS" in att_data and "atk_class" in a_edit:
+                c_num = int(a_edit["atk_class"] or 1)
+                att_data["CLASS"] = c_num
+                if c_num in (6, 8, 14, 16, 17, 19, 20, 21, 24):
+                    att_data["POWER"] = 100
+                if c_num in (17, 21, 22) and int(att_data.get("REACH") or 3) not in (1, 2):
+                    att_data["REACH"] = 2
+                if c_num in (6, 14):
+                    att_data["QTY_HEAL"] = new_val
+                    att_data["QTY_DAM"] = 0
+                elif c_num in (1, 2, 12, 13, 15, 23):
+                    att_data["QTY_DAM"] = new_val
+                    att_data["QTY_HEAL"] = 0
+                else:
+                    att_data["QTY_DAM"] = 0
+                    att_data["QTY_HEAL"] = 0
+            if "LEVEL" in att_data:
+                if int(att_data.get("CLASS") or 1) == 11:
+                    att_data["LEVEL"] = 1
+                elif "atk_level" in a_edit:
+                    max_lv = 2 if int(att_data.get("CLASS") or 1) == 10 else 4
+                    att_data["LEVEL"] = max(1, min(max_lv, int(a_edit["atk_level"] or 1)))
+            if "INFINITE" in att_data:
+                att_data["INFINITE"] = bool(a_edit.get("infinite")) if "infinite" in a_edit else bool(src_a["INFINITE"] in (True, "T", 1))
+            if "CRIT_HIT" in att_data:
+                att_data["CRIT_HIT"] = bool(src_a["CRIT_HIT"] in (True, "T", 1))
+
+            if "ALT_ATTACK" in att_data:
+                if idx == 1:
+                    att_data["ALT_ATTACK"] = "g000000000"
+                else:
+                    alt_v = str(a_edit.get("alt_attack") or "").strip().lower()
+                    alt_obj = a_edit.get("alt_attack_data")
+                    custom_alt_name = str((alt_obj.get("name") if isinstance(alt_obj, dict) else "") or a_edit.get("alt_attack_name") or "").strip()
+                    if alt_v and alt_v != "g000000000":
+                        src_alt_rec = next((r for r in att_recs if str(r["ATT_ID"]).strip().lower() == alt_v), None)
+                        if src_alt_rec and (isinstance(alt_obj, dict) or custom_alt_name):
+                            new_alt_aid = _next_free_dbf_id(existing_att_ids, "g000aa")
+                            alt_data = {f: src_alt_rec[f] for f in t_att.field_names}
+                            alt_data["ATT_ID"] = new_alt_aid
+                            alt_data["ALT_ATTACK"] = "g000000000"
+                            if isinstance(alt_obj, dict):
+                                alt_pwr = max(1, min(100, int(alt_obj.get("power_num") if alt_obj.get("power_num") is not None else 80)))
+                                alt_val = max(0, min(300, int(alt_obj.get("val_num") if alt_obj.get("val_num") is not None else 0)))
+                                alt_init = new_init
+                                alt_src = max(0, min(7, int(alt_obj.get("source_id") if alt_obj.get("source_id") is not None else (src_alt_rec["SOURCE"] or 0))))
+                                alt_rch = max(1, min(3, int(alt_obj.get("reach_id") if alt_obj.get("reach_id") is not None else (src_alt_rec["REACH"] or 3))))
+                                alt_cls = int(alt_obj.get("atk_class") or src_alt_rec["CLASS"] or 1)
+                                if alt_cls in (17, 21, 22) and alt_rch not in (1, 2):
+                                    alt_rch = 2
+                                alt_data["POWER"] = 100 if alt_cls in (6, 8, 14, 16, 17, 19, 20, 21, 24) else alt_pwr
+                                alt_data["INITIATIVE"] = alt_init
+                                alt_data["SOURCE"] = alt_src
+                                alt_data["REACH"] = alt_rch
+                                alt_data["CLASS"] = alt_cls
+                                if "LEVEL" in alt_data:
+                                    if alt_cls == 11:
+                                        alt_data["LEVEL"] = 1
+                                    elif "atk_level" in alt_obj:
+                                        max_alt_lv = 2 if alt_cls == 10 else 4
+                                        alt_data["LEVEL"] = max(1, min(max_alt_lv, int(alt_obj["atk_level"] or 1)))
+                                if alt_cls in (6, 14):
+                                    alt_data["QTY_HEAL"] = alt_val
+                                    alt_data["QTY_DAM"] = 0
+                                elif alt_cls in (1, 2, 12, 13, 15, 23):
+                                    alt_data["QTY_DAM"] = alt_val
+                                    alt_data["QTY_HEAL"] = 0
+                                else:
+                                    alt_data["QTY_DAM"] = 0
+                                    alt_data["QTY_HEAL"] = 0
+                                alt_data["INFINITE"] = bool(alt_obj.get("infinite"))
+                                if alt_cls != 24:
+                                    for wc in ("WARD1", "WARD2", "WARD3", "WARD4"):
+                                        if wc in alt_data:
+                                            alt_data[wc] = ""
+                                    if "QTY_WARDS" in alt_data:
+                                        alt_data["QTY_WARDS"] = 0
+                                elif any(k in alt_obj for k in ("ward1", "ward2", "ward3", "ward4")):
+                                    p_wards = []
+                                    for wk in ("ward1", "ward2", "ward3", "ward4"):
+                                        rw = str(alt_obj.get(wk) or "").strip()
+                                        if rw and rw.upper() != "G000000000":
+                                            p_wards.append(rw.lower())
+                                    for wi, wc in enumerate(("WARD1", "WARD2", "WARD3", "WARD4")):
+                                        if wc in alt_data:
+                                            alt_data[wc] = p_wards[wi] if wi < len(p_wards) else ""
+                                    if "QTY_WARDS" in alt_data:
+                                        alt_data["QTY_WARDS"] = len(p_wards)
+                            else:
+                                alt_data["INFINITE"] = bool(src_alt_rec["INFINITE"] in (True, "T", 1))
+                            alt_data["CRIT_HIT"] = bool(src_alt_rec["CRIT_HIT"] in (True, "T", 1))
+
+                            if custom_alt_name:
+                                alt_txt_id = _next_free_dbf_id(existing_txt_ids, "x000tg")
+                                t_g_alt = dbf.Table(TGLOBAL_DBF, codepage="cp866")
+                                t_g_alt.open(mode=dbf.READ_WRITE)
+                                t_g_alt.append({"TXT_ID": alt_txt_id, "TEXT": custom_alt_name, "VERIFIED": False, "CONTEXT": ""})
+                                t_g_alt.close()
+                                root_cfg.ensure_dbf_integrity(TGLOBAL_DBF)
+                                alt_data["NAME_TXT"] = alt_txt_id
+
+                            t_att.append(alt_data)
+                            alt_v = new_alt_aid
+
+                            # Если у альтернативной атаки класс 17, 21 или 22 — сохраняем её список юнитов в Gtransf.dbf
+                            if isinstance(alt_obj, dict) and int(alt_data.get("CLASS") or 1) in (17, 21, 22) and "transf_units" in alt_obj:
+                                non_ldr_ids = {
+                                    clean_id(r.get("UNIT_ID")).lower()
+                                    for r in gunits_rows
+                                    if int(r.get("UNIT_CAT") or 0) != 2
+                                }
+                                raw_alt_t = [
+                                    str(u).strip().lower()
+                                    for u in (alt_obj.get("transf_units") or [])
+                                    if str(u).strip().lower() in non_ldr_ids and str(u).strip().upper() != "G000000000"
+                                ]
+                                alt_cls_num = int(alt_data.get("CLASS") or 1)
+                                if alt_cls_num == 21:
+                                    target_is_small_alt = bool(adv_dbf["SIZE_SMALL"]) if (adv_dbf and "SIZE_SMALL" in adv_dbf and adv_dbf["SIZE_SMALL"] is not None) else bool(src_row.get("SIZE_SMALL") in (True, "T", 1))
+                                    size_lookup_alt = {
+                                        clean_id(r.get("UNIT_ID")).lower(): bool(r.get("SIZE_SMALL") in (True, "T", 1))
+                                        for r in gunits_rows
+                                    }
+                                    raw_alt_t = [u for u in raw_alt_t if size_lookup_alt.get(u) == target_is_small_alt][:1]
+                                elif alt_cls_num == 22 and len(raw_alt_t) > 2:
+                                    raw_alt_t = raw_alt_t[:2]
+                                gtransf_path = os.path.join(DBF_DIR, "Gtransf.dbf")
+                                if os.path.exists(gtransf_path):
+                                    t_tr_alt = dbf.Table(gtransf_path, codepage="cp866")
+                                    t_tr_alt.open(mode=dbf.READ_WRITE)
+                                    for tu in raw_alt_t:
+                                        t_tr_alt.append({"ATTACK_ID": new_alt_aid, "TRANSF_ID": tu})
+                                    t_tr_alt.close()
+                                    root_cfg.ensure_dbf_integrity(gtransf_path)
+                        att_data["ALT_ATTACK"] = alt_v
+                    else:
+                        att_data["ALT_ATTACK"] = "g000000000"
+            legacy_ward_map = {
+                "FIRE": "g000um0016",
+                "WATER": "g000um0005",
+                "AIR": "g000um0001",
+                "EARTH": "g000um0010",
+                "DEATH": "g000um0018",
+                "MIND": "g000um0011",
+            }
+            if int(att_data.get("CLASS") or 1) != 24:
+                for w_col in ("WARD1", "WARD2", "WARD3", "WARD4"):
+                    if w_col in att_data:
+                        att_data[w_col] = ""
+                if "QTY_WARDS" in att_data:
+                    att_data["QTY_WARDS"] = 0
+            elif any(k in a_edit for k in ("ward1", "ward2", "ward3", "ward4")):
+                packed_wards = []
+                for w_key in ("ward1", "ward2", "ward3", "ward4"):
+                    raw_w = str(a_edit.get(w_key) or "").strip()
+                    if not raw_w or raw_w.upper() == "G000000000":
+                        continue
+                    mapped_w = legacy_ward_map.get(raw_w.upper(), raw_w.lower())
+                    packed_wards.append(mapped_w)
+                for w_idx, w_col in enumerate(("WARD1", "WARD2", "WARD3", "WARD4")):
+                    if w_col in att_data:
+                        att_data[w_col] = packed_wards[w_idx] if w_idx < len(packed_wards) else ""
+                if "QTY_WARDS" in att_data:
+                    att_data["QTY_WARDS"] = len(packed_wards)
+
+            t_att.append(att_data)
+            final_att_ids[idx] = new_aid
+
+            # Если класс атаки 17 (Призыв), 21 (Превратить себя) или 22 (Превратить другого) — пишем в Gtransf.dbf
+            cur_cls = int(att_data.get("CLASS") or 1)
+            if cur_cls in (17, 21, 22) and "transf_units" in a_edit:
+                target_is_small = bool(adv_dbf["SIZE_SMALL"]) if (adv_dbf and "SIZE_SMALL" in adv_dbf and adv_dbf["SIZE_SMALL"] is not None) else bool(src_row.get("SIZE_SMALL") in (True, "T", 1))
+                non_leader_size_map = {
+                    clean_id(r.get("UNIT_ID")).lower(): bool(r.get("SIZE_SMALL") in (True, "T", 1))
+                    for r in gunits_rows
+                    if int(r.get("UNIT_CAT") or 0) != 2
+                }
+                raw_t_list = [
+                    str(u).strip().lower()
+                    for u in (a_edit.get("transf_units") or [])
+                    if str(u).strip().lower() in non_leader_size_map
+                    and str(u).strip().upper() != "G000000000"
+                    and (cur_cls != 21 or non_leader_size_map[str(u).strip().lower()] == target_is_small)
+                ]
+                if cur_cls == 21 and len(raw_t_list) > 1:
+                    raw_t_list = raw_t_list[:1]
+                elif cur_cls == 22 and len(raw_t_list) > 2:
+                    raw_t_list = raw_t_list[:2]
+                gtransf_path = os.path.join(DBF_DIR, "Gtransf.dbf")
+                if os.path.exists(gtransf_path):
+                    t_tr = dbf.Table(gtransf_path, codepage="cp866")
+                    t_tr.open(mode=dbf.READ_WRITE)
+                    had_tr_del = False
+                    for rec in t_tr:
+                        if str(rec["ATTACK_ID"]).strip().lower() == new_aid:
+                            dbf.delete(rec)
+                            had_tr_del = True
+                    if had_tr_del:
+                        t_tr.pack()
+                    for tu in raw_t_list:
+                        t_tr.append({"ATTACK_ID": new_aid, "TRANSF_ID": tu})
+                    t_tr.close()
+                    root_cfg.ensure_dbf_integrity(gtransf_path)
+    t_att.close()
+    root_cfg.ensure_dbf_integrity(GATTACKS_DBF)
+
+    # 3. Запись юнита (Gunits.dbf)
+    t_units = dbf.Table(GUNITS_DBF, codepage="cp866")
+    t_units.open(mode=dbf.READ_WRITE)
+    src_u_rec = next((r for r in t_units if str(r["UNIT_ID"]).strip().lower() == src_uid), None)
+    target_ucat = int(adv_dbf["UNIT_CAT"]) if (adv_dbf and "UNIT_CAT" in adv_dbf and adv_dbf["UNIT_CAT"] is not None) else int(src_u_rec["UNIT_CAT"] or 0)
+    is_leader = (target_ucat == 2)
+
+    leader_updates = {}
+    if is_leader and leader_in:
+        if "leadership" in leader_in:
+            leader_updates["LEADERSHIP"] = max(1, min(6, int(leader_in["leadership"] if leader_in["leadership"] is not None else 3)))
+        if "move" in leader_in:
+            leader_updates["MOVE"] = max(1, min(99, int(leader_in["move"] if leader_in["move"] is not None else 20)))
+        if "scout" in leader_in:
+            leader_updates["SCOUT"] = max(0, min(99, int(leader_in["scout"] if leader_in["scout"] is not None else 4)))
+
+    if mode == "overwrite":
+        final_uid = src_uid
+        upd = {
+            "LEVEL": new_level,
+            "XP_NEXT": new_xp_next if new_xp_next > 0 else src_u_rec["XP_NEXT"],
+            "HIT_POINT": new_hp,
+            "ARMOR": new_armor,
+            "ATTACK_ID": final_att_ids[0],
+            "ATTACK2_ID": final_att_ids[1],
+            **leader_updates,
+        }
+        dbf.write(src_u_rec, **upd)
+    else:
+        final_uid = _next_free_dbf_id(existing_unit_ids, "g000uu")
+        unit_data = {f: src_u_rec[f] for f in t_units.field_names}
+        donor_base = clean_id(unit_data.get("BASE_UNIT")).lower()
+        base_asset_uid = donor_base if (donor_base and donor_base != "g000000000") else src_uid
+        custom_assets = payload.get("assets")
+        need_full_clone = is_leader or bool(custom_assets)
+        gfx_base = final_uid if need_full_clone else base_asset_uid
+        extra_unit_fields = {}
+        if adv_dbf:
+            if adv_dbf.get("RACE_ID"):
+                extra_unit_fields["RACE_ID"] = str(adv_dbf["RACE_ID"]).strip().lower()
+            for int_col in ("UNIT_CAT", "BRANCH", "SUBRACE", "DEATH_ANIM", "REGEN", "XP_KILLED"):
+                if int_col in adv_dbf and adv_dbf[int_col] is not None and int_col in unit_data:
+                    extra_unit_fields[int_col] = int(adv_dbf[int_col])
+            for bool_col in ("SIZE_SMALL", "ATCK_TWICE", "WATER_ONLY"):
+                if bool_col in adv_dbf and adv_dbf[bool_col] is not None and bool_col in unit_data:
+                    extra_unit_fields[bool_col] = bool(adv_dbf[bool_col])
+            for cost_col, gold_key in [("ENROLL_C", "ENROLL_GOLD"), ("REVIVE_C", "REVIVE_GOLD"), ("HEAL_C", "HEAL_GOLD"), ("TRAINING_C", "TRAIN_GOLD")]:
+                if gold_key in adv_dbf and cost_col in unit_data:
+                    g_num = int(adv_dbf[gold_key] or 0)
+                    extra_unit_fields[cost_col] = f"g{max(0, min(9999, g_num)):04d}:r0000:y0000:e0000:w0000"
+
+            u_cat = int(extra_unit_fields.get("UNIT_CAT", unit_data.get("UNIT_CAT") or 0))
+            if u_cat != 2:
+                extra_unit_fields.update({"MOVE": 0, "SCOUT": None, "LEADERSHIP": None, "LEADER_CAT": None})
+                cur_br = int(extra_unit_fields.get("BRANCH", unit_data.get("BRANCH") or 0))
+                if cur_br == 5:
+                    extra_unit_fields["BRANCH"] = 0
+            else:
+                lcat_raw = str(adv_dbf.get("LEADER_CAT", "None")).strip()
+                lcat_int = 1 if lcat_raw in ("", "None", "0") else int(lcat_raw)
+                extra_unit_fields["LEADER_CAT"] = lcat_int
+                extra_unit_fields["BRANCH"] = 5
+                is_small_u = bool(extra_unit_fields.get("SIZE_SMALL", unit_data.get("SIZE_SMALL") in (True, "T", 1)))
+                min_lead = 1 if is_small_u else 2
+                if adv_dbf.get("CAN_FLY"):
+                    extra_unit_fields["WATER_ONLY"] = False
+                extra_unit_fields["MOVE"] = max(1, int(leader_updates.get("MOVE") if "MOVE" in leader_updates else (adv_dbf.get("MOVE") or 20)))
+                extra_unit_fields["SCOUT"] = max(0, int(leader_updates.get("SCOUT") if "SCOUT" in leader_updates else (adv_dbf.get("SCOUT") if adv_dbf.get("SCOUT") is not None else 4)))
+                extra_unit_fields["LEADERSHIP"] = max(min_lead, int(leader_updates.get("LEADERSHIP") if "LEADERSHIP" in leader_updates else (adv_dbf.get("LEADERSHIP") or 3)))
+                # У лидера обязательно должен быть заполнен ABIL_TXT, иначе игра вылетает
+                cur_abil = clean_id(unit_data.get("ABIL_TXT")).lower()
+                if not cur_abil or cur_abil == "g000000000":
+                    donor_ldr = next(
+                        (
+                            r for r in gunits_rows
+                            if int(r.get("UNIT_CAT") or 0) == 2
+                            and int(r.get("LEADER_CAT") or 0) == lcat_int
+                            and clean_id(r.get("ABIL_TXT")).lower() not in ("", "g000000000")
+                        ),
+                        None,
+                    )
+                    if donor_ldr:
+                        extra_unit_fields["ABIL_TXT"] = clean_id(donor_ldr.get("ABIL_TXT")).lower()
+                    elif "x000tg0013" in existing_txt_ids:
+                        extra_unit_fields["ABIL_TXT"] = "x000tg0013"
+
+            # Обработка CDA (GDynUpgr.DBF)
+            if not adv_dbf.get("cda_manual"):
+                for field_name in ("DYN_UPG1", "DYN_UPG2"):
+                    if field_name in adv_dbf:
+                        preset_id = str(adv_dbf.get(field_name) or "").strip().lower()
+                        extra_unit_fields[field_name] = preset_id if preset_id else "g000000000"
+            else:
+                gdyn_path = os.path.join(DBF_DIR, "GDynUpgr.DBF")
+                gdyn_all = load_dbf_data(gdyn_path)
+                existing_dyn_ids = {clean_id(r.get("UPGRADE_ID")).lower() for r in gdyn_all if clean_id(r.get("UPGRADE_ID"))}
+                t_dyn = dbf.Table(gdyn_path, codepage="cp866")
+                t_dyn.open(mode=dbf.READ_WRITE)
+                dyn_recs = list(t_dyn)
+                for field_name, cda_dict in [("DYN_UPG1", adv_dbf.get("CDA1") or {}), ("DYN_UPG2", adv_dbf.get("CDA2") or {})]:
+                    if dyn_recs:
+                        new_du_id = _next_free_dbf_id(existing_dyn_ids, "g000du")
+                        du_data = {f: dyn_recs[0][f] for f in t_dyn.field_names}
+                        du_data["UPGRADE_ID"] = new_du_id
+                        for col_k, val_v in cda_dict.items():
+                            if col_k not in du_data:
+                                continue
+                            num_v = int(val_v or 0)
+                            if col_k in ("REVIVE_C", "HEAL_C", "TRAINING_C"):
+                                du_data[col_k] = f"g{max(0, min(9999, num_v)):04d}:r0000:y0000:e0000:w0000"
+                            else:
+                                du_data[col_k] = num_v
+                        t_dyn.append(du_data)
+                        extra_unit_fields[field_name] = new_du_id
+                t_dyn.close()
+                root_cfg.ensure_dbf_integrity(gdyn_path)
+
+        unit_data.update({
+            "UNIT_ID": final_uid,
+            "NAME_TXT": n_tid,
+            "DESC_TXT": d_tid,
+            "BASE_UNIT": gfx_base,
+            "LEVEL": new_level,
+            "XP_NEXT": new_xp_next if new_xp_next > 0 else unit_data.get("XP_NEXT"),
+            "HIT_POINT": new_hp,
+            "ARMOR": new_armor,
+            "ATTACK_ID": final_att_ids[0],
+            "ATTACK2_ID": final_att_ids[1],
+            "PREV_ID": "g000000000",
+            "UPGRADE_B": "g000000000",
+            "ENROLL_B": "g000000000",
+            **leader_updates,
+            **extra_unit_fields,
+        })
+        if int(unit_data.get("UNIT_CAT") or 0) == 2:
+            is_leader = True
+        t_units.append(unit_data)
+    t_units.close()
+    root_cfg.ensure_dbf_integrity(GUNITS_DBF)
+
+    # 3.5. Клонирование графики (.ff) и звуков (.wdt/.wdb) для лидера или кастомного юнита
+    if mode == "clone":
+        custom_assets = payload.get("assets")
+        if is_leader or custom_assets:
+            game_root = os.path.dirname(DBF_DIR)
+            donor_fallback = (clean_id(src_row.get("BASE_UNIT")).upper() or src_uid.upper())
+            if donor_fallback == "G000000000":
+                donor_fallback = src_uid.upper()
+            assets_cfg = custom_assets or {
+                "sound": src_uid.upper(),
+                "iso": donor_fallback,
+                "battle": donor_fallback,
+                "face": donor_fallback,
+            }
+            res_iso = _resolve_donor_assets(gunits_rows, assets_cfg.get("iso") or src_uid, donor_fallback, is_leader=is_leader, race_id=unit_data.get("RACE_ID", ""))
+            res_bat = _resolve_donor_assets(gunits_rows, assets_cfg.get("battle") or src_uid, donor_fallback, is_leader=is_leader)
+            res_face = _resolve_donor_assets(gunits_rows, assets_cfg.get("face") or src_uid, donor_fallback, is_leader=is_leader)
+            snd_pref = str(assets_cfg.get("sound") or src_uid).upper()
+            res_snd = _resolve_donor_assets(gunits_rows, snd_pref, donor_fallback, is_leader=is_leader)
+
+            clone_item = {
+                "target": final_uid.upper(),
+                "sound": res_snd["sound_wdt"],
+                "sound_wdb": res_snd["sound_wdb"],
+                "sound_fallbacks": res_snd["sound_fallbacks"],
+                "iso": res_iso["iso"],
+                "battle": res_bat["battle"],
+                "face": res_face["face"],
+            }
+            clone_everywhere_mod.clone_unit_everywhere(game_root, [clone_item])
+            image_cache.clear()
+            RES.portraits_map.clear()
+            RES.events_raw.clear()
+            RES.bat_raw.clear()
+            RES.bat_slices.clear()
+            RES.voices_raw.clear()
+            RES.get_battle_media.cache_clear()
+            RES.build_indexes()
+
+    # 4. Запись иммунитетов и стойкостей в Gimmu.dbf по эталону существующих записей
+    latts_rows = load_dbf_data(os.path.join(DBF_DIR, "LAttS.dbf"))
+    id_to_latts_code = {}
+    for r in latts_rows:
+        if r.get("ID") is not None:
+            for k, v in r.items():
+                if k.upper() != "ID" and str(v).strip().lower().startswith("g000"):
+                    id_to_latts_code[int(r["ID"])] = str(v).strip().lower()
+
+    immu_path = os.path.join(DBF_DIR, "Gimmu.dbf")
+    if os.path.exists(immu_path):
+        t_im = dbf.Table(immu_path, codepage="cp866")
+        t_im.open(mode=dbf.READ_WRITE)
+        for rec in t_im:
+            if str(rec["UNIT_ID"]).strip().lower() == final_uid:
+                dbf.delete(rec)
+        for src_str, cat_val in immu_map_in.items():
+            c_int = int(cat_val or 1)
+            s_int = int(src_str)
+            if c_int in (2, 3):
+                t_im.append({
+                    "UNIT_ID": final_uid,
+                    "IMMUNITY": s_int,
+                    "IMMUNECAT": c_int,
+                })
+        t_im.close()
+        root_cfg.ensure_dbf_integrity(immu_path)
+
+    # 4.5. Запись способности «Полёт» в GMabi.dbf (3 записи: M_ABILITY = 0, 1, 3)
+    gmabi_path = None
+    for fn in os.listdir(DBF_DIR):
+        if fn.lower() == "gmabi.dbf":
+            gmabi_path = os.path.join(DBF_DIR, fn)
+            break
+    if gmabi_path and os.path.exists(gmabi_path):
+        can_fly = bool(adv_dbf.get("CAN_FLY")) if adv_dbf else False
+        if not is_leader:
+            can_fly = False
+        t_gm = dbf.Table(gmabi_path, codepage="cp866")
+        t_gm.open(mode=dbf.READ_WRITE)
+        had_changes = False
+        for rec in t_gm:
+            if str(rec["UNIT_ID"]).strip().lower() == final_uid:
+                dbf.delete(rec)
+                had_changes = True
+        if had_changes:
+            t_gm.pack()
+        if can_fly:
+            for m_val in (0, 1, 3):
+                t_gm.append({"UNIT_ID": final_uid, "M_ABILITY": m_val})
+        t_gm.close()
+        root_cfg.ensure_dbf_integrity(gmabi_path)
+
+    # 5. Если редактирование вызвано из ветки столицы — сразу ставим юнита в здание
+    if cap_ctx and cap_ctx.get("bid"):
+        ok_b, msg_b = apply_building_unit_change(
+            str(cap_ctx.get("bid", "")).upper(),
+            final_uid.upper(),
+            str(cap_ctx.get("target_uid", "")).upper(),
+        )
+        set_progress(False)
+        return ok_b, msg_b, final_uid.upper()
+
+    build_units_metadata()
+    set_progress(False)
+    return True, f"Юнит успешно сохранён ({final_uid.upper()})! Бэкап: {snap['folder']}", final_uid.upper()
+
+
+def _is_custom_9001_id(id_str, prefix):
+    s = str(id_str or "").strip().lower()
+    p = prefix.lower()
+    if not s.startswith(p):
+        return False
+    tail = s[len(p):len(p) + 4]
+    return tail.isdigit() and int(tail) >= 9001
+
+
+def delete_custom_unit(uid):
+    """Безопасно удаляет пользовательского юнита (G000UU9001+) из всех DBF без риска повредить .ff-архивы."""
+    t_uid = uid.strip().lower()
+    if not _is_custom_9001_id(t_uid, "g000uu"):
+        return False, "Защита: удалять можно только пользовательских юнитов с ID G000UU9001 и выше!"
+
+    gunits_rows = load_dbf_data(GUNITS_DBF)
+    target_row = next((r for r in gunits_rows if clean_id(r.get("UNIT_ID")).lower() == t_uid), None)
+    if not target_row:
+        return False, f"Юнит {uid} не найден в Gunits.dbf."
+
+    tglobal_rows = load_dbf_data(TGLOBAL_DBF)
+    txt_lookup = {clean_id(r.get("TXT_ID")).lower(): str(r.get("TEXT", "")).strip() for r in tglobal_rows}
+    del_name = txt_lookup.get(clean_id(target_row.get("NAME_TXT")).lower(), uid)
+
+    root_cfg.init_paths(os.path.dirname(DBF_DIR))
+    set_progress(True, f"Удаление юнита {uid} из базы...", clear_logs=True)
+    print(f"Создаём резервную копию перед удалением «{del_name}» ({uid})...")
+    snap = root_cfg.make_snapshot("Удаление юнита", f"Удалён «{del_name}» ({uid})")
+
+    txt_ids_to_del = set()
+    for col in ("NAME_TXT", "DESC_TXT", "ABIL_TXT"):
+        tid = clean_id(target_row.get(col)).lower()
+        if _is_custom_9001_id(tid, "x000tg"):
+            txt_ids_to_del.add(tid)
+
+    other_units = [r for r in gunits_rows if clean_id(r.get("UNIT_ID")).lower() != t_uid]
+    used_attacks = set()
+    used_dyns = set()
+    for r in other_units:
+        for ac in ("ATTACK_ID", "ATTACK2_ID"):
+            av = clean_id(r.get(ac)).lower()
+            if av and av != "g000000000":
+                used_attacks.add(av)
+        for dc in ("DYN_UPG1", "DYN_UPG2"):
+            dv = clean_id(r.get(dc)).lower()
+            if dv and dv != "g000000000":
+                used_dyns.add(dv)
+
+    # Проверяем также ссылки ALT_ATTACK в Gattacks.dbf
+    gattacks_rows = load_dbf_data(GATTACKS_DBF)
+    for ar in gattacks_rows:
+        aid_cur = clean_id(ar.get("ATT_ID")).lower()
+        alt_cur = clean_id(ar.get("ALT_ATTACK")).lower()
+        if alt_cur and alt_cur != "g000000000" and aid_cur not in (
+            clean_id(target_row.get("ATTACK_ID")).lower(),
+            clean_id(target_row.get("ATTACK2_ID")).lower(),
+        ):
+            used_attacks.add(alt_cur)
+
+    att_ids_to_del = set()
+    for ac in ("ATTACK_ID", "ATTACK2_ID"):
+        av = clean_id(target_row.get(ac)).lower()
+        if _is_custom_9001_id(av, "g000aa") and av not in used_attacks:
+            att_ids_to_del.add(av)
+            ar_row = next((ar for ar in gattacks_rows if clean_id(ar.get("ATT_ID")).lower() == av), None)
+            if ar_row:
+                alt_av = clean_id(ar_row.get("ALT_ATTACK")).lower()
+                if _is_custom_9001_id(alt_av, "g000aa") and alt_av not in used_attacks:
+                    att_ids_to_del.add(alt_av)
+
+    dyn_ids_to_del = set()
+    for dc in ("DYN_UPG1", "DYN_UPG2"):
+        dv = clean_id(target_row.get(dc)).lower()
+        if _is_custom_9001_id(dv, "g000du") and dv not in used_dyns:
+            dyn_ids_to_del.add(dv)
+
+    # 1. Удаляем из Gunits.dbf и сбрасываем ссылки у возможных наследников
+    t_units = dbf.Table(GUNITS_DBF, codepage="cp866")
+    t_units.open(mode=dbf.READ_WRITE)
+    for rec in t_units:
+        cur_u = str(rec["UNIT_ID"]).strip().lower()
+        if cur_u == t_uid:
+            dbf.delete(rec)
+        else:
+            upd = {}
+            if str(rec["PREV_ID"]).strip().lower() == t_uid:
+                upd["PREV_ID"] = "g000000000"
+            if upd:
+                dbf.write(rec, **upd)
+    t_units.pack()
+    t_units.close()
+    root_cfg.ensure_dbf_integrity(GUNITS_DBF)
+
+    # 2. Удаляем неиспользуемые пользовательские атаки из Gattacks.dbf
+    if att_ids_to_del:
+        t_att = dbf.Table(GATTACKS_DBF, codepage="cp866")
+        t_att.open(mode=dbf.READ_WRITE)
+        for rec in t_att:
+            if str(rec["ATT_ID"]).strip().lower() in att_ids_to_del:
+                for tc in ("NAME_TXT", "DESC_TXT"):
+                    tv = str(rec[tc]).strip().lower()
+                    if _is_custom_9001_id(tv, "x000tg"):
+                        txt_ids_to_del.add(tv)
+                dbf.delete(rec)
+        t_att.pack()
+        t_att.close()
+        root_cfg.ensure_dbf_integrity(GATTACKS_DBF)
+
+        gtransf_path = os.path.join(DBF_DIR, "Gtransf.dbf")
+        if os.path.exists(gtransf_path):
+            t_tr = dbf.Table(gtransf_path, codepage="cp866")
+            t_tr.open(mode=dbf.READ_WRITE)
+            has_tr_del = False
+            for rec in t_tr:
+                if str(rec["ATTACK_ID"]).strip().lower() in att_ids_to_del:
+                    dbf.delete(rec)
+                    has_tr_del = True
+            if has_tr_del:
+                t_tr.pack()
+            t_tr.close()
+            root_cfg.ensure_dbf_integrity(gtransf_path)
+
+    # 3. Удаляем пользовательские тексты из Tglobal.dbf
+    if txt_ids_to_del:
+        t_glob = dbf.Table(TGLOBAL_DBF, codepage="cp866")
+        t_glob.open(mode=dbf.READ_WRITE)
+        for rec in t_glob:
+            if str(rec["TXT_ID"]).strip().lower() in txt_ids_to_del:
+                dbf.delete(rec)
+        t_glob.pack()
+        t_glob.close()
+        root_cfg.ensure_dbf_integrity(TGLOBAL_DBF)
+
+    # 4. Удаляем иммунитеты из Gimmu.dbf и GimmuC.dbf
+    for im_name in ("Gimmu.dbf", "GimmuC.dbf"):
+        im_path = os.path.join(DBF_DIR, im_name)
+        if os.path.exists(im_path):
+            t_im = dbf.Table(im_path, codepage="cp866")
+            t_im.open(mode=dbf.READ_WRITE)
+            has_del = False
+            for rec in t_im:
+                if str(rec["UNIT_ID"]).strip().lower() == t_uid:
+                    dbf.delete(rec)
+                    has_del = True
+            if has_del:
+                t_im.pack()
+            t_im.close()
+            root_cfg.ensure_dbf_integrity(im_path)
+
+    # 5. Удаляем неиспользуемые CDA из GDynUpgr.DBF
+    gdyn_path = os.path.join(DBF_DIR, "GDynUpgr.DBF")
+    if dyn_ids_to_del and os.path.exists(gdyn_path):
+        t_dyn = dbf.Table(gdyn_path, codepage="cp866")
+        t_dyn.open(mode=dbf.READ_WRITE)
+        for rec in t_dyn:
+            if str(rec["UPGRADE_ID"]).strip().lower() in dyn_ids_to_del:
+                dbf.delete(rec)
+        t_dyn.pack()
+        t_dyn.close()
+        root_cfg.ensure_dbf_integrity(gdyn_path)
+
+    # 6. Очищаем ссылки в GRace.dbf и GLabi.dbf
+    grace_path = os.path.join(DBF_DIR, "GRace.dbf")
+    if os.path.exists(grace_path):
+        t_gr = dbf.Table(grace_path, codepage="cp866")
+        t_gr.open(mode=dbf.READ_WRITE)
+        for rec in t_gr:
+            for fn in t_gr.field_names:
+                if fn != "RACE_ID" and str(rec[fn]).strip().lower() == t_uid:
+                    dbf.write(rec, **{fn: "g000000000"})
+        t_gr.close()
+        root_cfg.ensure_dbf_integrity(grace_path)
+
+    for gl_name in ("GLabi.dbf", "Glabi.dbf", "GMabi.dbf", "Gmabi.dbf"):
+        gl_path = os.path.join(DBF_DIR, gl_name)
+        if os.path.exists(gl_path):
+            t_gl = dbf.Table(gl_path, codepage="cp866")
+            t_gl.open(mode=dbf.READ_WRITE)
+            has_del = False
+            for rec in t_gl:
+                if str(rec["UNIT_ID"]).strip().lower() == t_uid:
+                    dbf.delete(rec)
+                    has_del = True
+            if has_del:
+                t_gl.pack()
+            t_gl.close()
+            root_cfg.ensure_dbf_integrity(gl_path)
+
+    # Если пользовательских юнитов G000UU9001+ в базе больше не осталось — восстанавливаем эталонные .orig архивы
+    remaining_custom = [
+        r for r in other_units
+        if _is_custom_9001_id(clean_id(r.get("UNIT_ID")).lower(), "g000uu")
+    ]
+    if not remaining_custom:
+        game_root = os.path.dirname(DBF_DIR)
+        for rel_path in (
+            os.path.join("Sounds", "Battle.wdt"),
+            os.path.join("Sounds", "Midgard.wdb"),
+            os.path.join("Imgs", "ISOUnit.ff"),
+            os.path.join("Imgs", "BatUnits.ff"),
+            os.path.join("Imgs", "Faces.ff"),
+            os.path.join("Imgs", "Events.ff"),
+        ):
+            work_f = os.path.join(game_root, rel_path)
+            orig_f = work_f + ".orig"
+            if os.path.exists(orig_f):
+                shutil.copy2(orig_f, work_f)
+
+    image_cache.clear()
+    RES.portraits_map.clear()
+    RES.events_raw.clear()
+    RES.bat_raw.clear()
+    RES.bat_slices.clear()
+    RES.voices_raw.clear()
+    RES.get_battle_media.cache_clear()
+    RES.build_indexes()
+    build_units_metadata()
+    set_progress(False)
+    return True, f"Юнит {uid} удалён из базы! Бэкап: {snap['folder']}"
+
+
+def select_and_apply_game_dir():
+    """Открывает системный диалог выбора папки с Disciples 2 и перегружает ресурсы."""
+    import tkinter as tk
+    from tkinter import filedialog
+    import parsers as parsers_mod
+    import capital_builder as cap_builder_mod
+
+    tk_root = tk.Tk()
+    tk_root.withdraw()
+    tk_root.attributes("-topmost", True)
+    chosen = filedialog.askdirectory(
+        title="Выберите корневую папку Disciples 2",
+        initialdir=root_cfg.GAME_DIR,
+    )
+    tk_root.destroy()
+
+    if not chosen:
+        return False, "cancelled", root_cfg.GAME_DIR
+
+    chosen = os.path.normpath(chosen)
+    if not os.path.exists(os.path.join(chosen, "Globals", "Gunits.dbf")):
+        return False, "В выбранной папке не найдена директория Globals\\Gunits.dbf!", root_cfg.GAME_DIR
+
+    set_progress(True, "Переключение папки игры и индексация архивов...", clear_logs=True)
+    try:
+        print(f"Выбрана папка: {chosen}")
+        root_cfg.save_game_dir_setting(chosen)
+        root_cfg.ensure_zero_backup(chosen)
+
+        for mod in (sys.modules[__name__], parsers_mod, cap_builder_mod):
+            for attr in (
+                "GAME_DIR", "IMGS_DIR", "DBF_DIR",
+                "EVENTS_FF", "ISOUNIT_FF", "GUNITS_DBF", "GATTACKS_DBF", "TGLOBAL_DBF",
+                "BATUNITS_FF", "ISOANIM_FF", "MIDGARD_WDB",
+                "CAPITAL_FF", "CAPITAL_DAT", "GBUILD_DBF", "ICONBLD_FF", "FACES_FF",
+            ):
+                if hasattr(root_cfg, attr):
+                    setattr(mod, attr, getattr(root_cfg, attr))
+
+        print("Очищаем кэш предыдущей версии игры...")
+        image_cache.clear()
+        parsers_mod.CAPITAL_MEDIA_CACHE["cap_path"] = ""
+        parsers_mod.CAPITAL_MEDIA_CACHE["bld_path"] = ""
+        parsers_mod.CAPITAL_MEDIA_CACHE["face_path"] = ""
+        RES.portraits_map.clear()
+        RES.events_raw.clear()
+        RES.bat_raw.clear()
+        RES.bat_slices.clear()
+        RES.voices_raw.clear()
+        RES.cap_icons_raw.clear()
+        RES.get_battle_media.cache_clear()
+        RES.build_indexes()
+        build_units_metadata()
+        print("Загрузка новой папки успешно завершена!")
+        return True, f"Папка игры изменена на:\n{chosen}", chosen
+    finally:
+        set_progress(False)
+
+def perform_mod_install(filename, mode="merge"):
+    import parsers as parsers_mod
+    set_progress(True, f"Установка мода ({'Слияние' if mode == 'merge' else 'Чистая установка'})...", clear_logs=True)
+    try:
+        ok, msg = mod_manager.install_mod_package(filename, mode, root_cfg.GAME_DIR)
+        if not ok:
+            return False, msg
+        print("Переиндексируем обновлённые архивы и базы данных...")
+        image_cache.clear()
+        parsers_mod.CAPITAL_MEDIA_CACHE["cap_path"] = ""
+        parsers_mod.CAPITAL_MEDIA_CACHE["bld_path"] = ""
+        parsers_mod.CAPITAL_MEDIA_CACHE["face_path"] = ""
+        RES.portraits_map.clear()
+        RES.events_raw.clear()
+        RES.bat_raw.clear()
+        RES.bat_slices.clear()
+        RES.voices_raw.clear()
+        RES.cap_icons_raw.clear()
+        RES.get_battle_media.cache_clear()
+        RES.build_indexes()
+        build_units_metadata()
+        print("Установка мода успешно завершена!")
+        return True, msg
+    finally:
+        set_progress(False)
+
+
+def perform_backup_restore(folder_name):
+    import parsers as parsers_mod
+    set_progress(True, "Восстановление файлов игры из бэкапа...", clear_logs=True)
+    try:
+        print(f"Восстанавливаем бэкап: {folder_name}...")
+        ok, msg = root_cfg.restore_game_backup(folder_name, root_cfg.GAME_DIR)
+        if not ok:
+            return False, msg
+        if folder_name == "0000_INITIAL_ZERO":
+            backups_root = os.path.join(root_cfg.GAME_DIR, "D2UnitForge_Backups")
+            if os.path.isdir(backups_root):
+                removed_cnt = 0
+                for entry in os.listdir(backups_root):
+                    if entry == "0000_INITIAL_ZERO":
+                        continue
+                    full_p = os.path.join(backups_root, entry)
+                    if os.path.isdir(full_p):
+                        shutil.rmtree(full_p, ignore_errors=True)
+                        removed_cnt += 1
+                if removed_cnt > 0:
+                    print(f"Очищено промежуточных бэкапов: {removed_cnt}")
+        print("Переиндексируем восстановленные архивы и базы данных...")
+        image_cache.clear()
+        parsers_mod.CAPITAL_MEDIA_CACHE["cap_path"] = ""
+        parsers_mod.CAPITAL_MEDIA_CACHE["bld_path"] = ""
+        parsers_mod.CAPITAL_MEDIA_CACHE["face_path"] = ""
+        RES.portraits_map.clear()
+        RES.events_raw.clear()
+        RES.bat_raw.clear()
+        RES.bat_slices.clear()
+        RES.voices_raw.clear()
+        RES.cap_icons_raw.clear()
+        RES.get_battle_media.cache_clear()
+        RES.build_indexes()
+        build_units_metadata()
+        print("Откат успешно завершён!")
+        return True, msg
+    finally:
+        set_progress(False)
+
+def validate_database_integrity():
+    """Проверяет DBF-таблицы и медиа-индексы на битые ссылки, дубликаты и конфликты ветки."""
+    issues = []
+
+    def add_issue(severity, category, target_id, target_name, message, unit_id=""):
+        issues.append({
+            "severity": severity,  # "critical" или "warning"
+            "category": category,
+            "target_id": target_id,
+            "target_name": target_name,
+            "message": message,
+            "unit_id": unit_id,
+        })
+
+    gunits = load_dbf_data(GUNITS_DBF)
+    gattacks = load_dbf_data(GATTACKS_DBF)
+    tglobal = load_dbf_data(TGLOBAL_DBF)
+    gbuild = load_dbf_data(GBUILD_DBF)
+    gdyn = load_dbf_data(os.path.join(DBF_DIR, "GDynUpgr.DBF"))
+    grace = load_dbf_data(os.path.join(DBF_DIR, "GRace.dbf"))
+
+    txt_map = {}
+    seen_txt = set()
+    for r in tglobal:
+        tid = clean_id(r.get("TXT_ID")).upper()
+        if not tid:
+            continue
+        if tid in seen_txt:
+            add_issue("critical", "Tglobal.dbf", tid, tid, f"Дубликат текстового ID {tid} в Tglobal.dbf.")
+        seen_txt.add(tid)
+        txt_map[tid] = str(r.get("TEXT", "")).strip()
+
+    att_map = {}
+    seen_att = set()
+    for r in gattacks:
+        aid = clean_id(r.get("ATT_ID")).upper()
+        if not aid:
+            continue
+        if aid in seen_att:
+            add_issue("critical", "Gattacks.dbf", aid, aid, f"Дубликат ID атаки {aid} в Gattacks.dbf.")
+        seen_att.add(aid)
+        att_map[aid] = r
+
+    build_ids = {clean_id(r.get("BUILD_ID")).upper() for r in gbuild if clean_id(r.get("BUILD_ID"))}
+    dyn_ids = {clean_id(r.get("UPGRADE_ID")).upper() for r in gdyn if clean_id(r.get("UPGRADE_ID"))}
+
+    unit_map = {}
+    seen_units = set()
+    for r in gunits:
+        uid = clean_id(r.get("UNIT_ID")).upper()
+        if not uid:
+            continue
+        n_ref = clean_id(r.get("NAME_TXT")).upper()
+        uname = txt_map.get(n_ref, uid)
+        if uid in seen_units:
+            add_issue("critical", "Gunits.dbf", uid, uname, f"Дубликат UNIT_ID {uid} в Gunits.dbf.", uid)
+        seen_units.add(uid)
+        unit_map[uid] = r
+
+    # Проверка атак
+    for aid, r in att_map.items():
+        n_ref = clean_id(r.get("NAME_TXT")).upper()
+        aname = txt_map.get(n_ref, aid)
+        if n_ref and n_ref != "X000000000" and n_ref not in txt_map:
+            add_issue("warning", "Gattacks.dbf", aid, aname, f"Атака {aid} ссылается на несуществующий текст имени {n_ref}.")
+        alt_id = clean_id(r.get("ALT_ATTACK")).upper()
+        if alt_id and alt_id != "G000000000" and alt_id not in att_map:
+            add_issue("warning", "Gattacks.dbf", aid, aname, f"Атака {aid} («{aname}») ссылается на несуществующую ALT_ATTACK {alt_id}.")
+
+    # Проверка юнитов
+    cached_by_id = {u["id"]: u for u in UNITS_CACHE}
+    for uid, r in unit_map.items():
+        n_ref = clean_id(r.get("NAME_TXT")).upper()
+        d_ref = clean_id(r.get("DESC_TXT")).upper()
+        uname = txt_map.get(n_ref, uid)
+
+        if n_ref and n_ref != "X000000000" and n_ref not in txt_map:
+            add_issue("warning", "Текст", uid, uname, f"Не найден NAME_TXT ({n_ref}) в Tglobal.dbf.", uid)
+        if d_ref and d_ref != "X000000000" and d_ref not in txt_map:
+            add_issue("warning", "Текст", uid, uname, f"Не найден DESC_TXT ({d_ref}) в Tglobal.dbf.", uid)
+
+        if int(r.get("UNIT_CAT") or 0) == 2:
+            abil_ref = clean_id(r.get("ABIL_TXT")).upper()
+            if not abil_ref or abil_ref == "G000000000" or abil_ref not in txt_map:
+                add_issue("critical", "Лидер", uid, uname, "У лидера отсутствует текст способности ABIL_TXT (вылет игры при открытии героя!).", uid)
+            if int(r.get("BRANCH") or 0) != 5:
+                add_issue("critical", "Лидер", uid, uname, f"У лидера в поле BRANCH стоит {r.get('BRANCH')} вместо 5 (вылет игры при найме/открытии героя!).", uid)
+
+        a1 = clean_id(r.get("ATTACK_ID")).upper()
+        a2 = clean_id(r.get("ATTACK2_ID")).upper()
+        if a1 and a1 != "G000000000" and a1 not in att_map:
+            add_issue("critical", "Атаки", uid, uname, f"Основная атака {a1} не найдена в Gattacks.dbf (вылет в бою!).", uid)
+        if a2 and a2 != "G000000000" and a2 not in att_map:
+            add_issue("critical", "Атаки", uid, uname, f"Вторая атака {a2} не найдена в Gattacks.dbf (вылет в бою!).", uid)
+
+        prev_id = clean_id(r.get("PREV_ID")).upper()
+        if prev_id and prev_id != "G000000000":
+            if prev_id not in unit_map:
+                add_issue("critical", "Эволюция", uid, uname, f"Предыдущий юнит PREV_ID ({prev_id}) не найден в Gunits.dbf.", uid)
+            else:
+                prev_r = unit_map[prev_id]
+                cur_small = bool(r.get("SIZE_SMALL") in (True, "T", 1))
+                prev_small = bool(prev_r.get("SIZE_SMALL") in (True, "T", 1))
+                if cur_small != prev_small:
+                    add_issue("critical", "Размер отряда", uid, uname, f"Несовпадение размера (1/2 клетки) с предыдущим юнитом {prev_id} в ветке прокачки!", uid)
+
+        upg_b = clean_id(r.get("UPGRADE_B")).upper()
+        enr_b = clean_id(r.get("ENROLL_B")).upper()
+        if upg_b and upg_b != "G000000000" and upg_b not in build_ids:
+            add_issue("critical", "Столица", uid, uname, f"Здание улучшения UPGRADE_B ({upg_b}) не найдено в Gbuild.DBF.", uid)
+        if enr_b and enr_b != "G000000000" and enr_b not in build_ids:
+            add_issue("critical", "Столица", uid, uname, f"Здание найма ENROLL_B ({enr_b}) не найдено в Gbuild.DBF.", uid)
+
+        for d_col in ("DYN_UPG1", "DYN_UPG2"):
+            did = clean_id(r.get(d_col)).upper()
+            if did and did != "G000000000" and did not in dyn_ids:
+                add_issue("critical", "Прокачка (CDA)", uid, uname, f"Ссылка {d_col} ({did}) не найдена в GDynUpgr.DBF.", uid)
+
+        u_cached = cached_by_id.get(uid)
+        if u_cached:
+            if not u_cached.get("portrait"):
+                add_issue("warning", "Графика", uid, uname, "Не найден портрет в Events.ff.", uid)
+            if not u_cached.get("battle_anim"):
+                add_issue("warning", "Графика", uid, uname, "Не найдена боевая анимация в BatUnits.ff.", uid)
+
+    # Проверка GRace.dbf
+    for r in grace:
+        race_id = clean_id(r.get("RACE_ID")).upper()
+        for fn, val in r.items():
+            if fn.upper() == "RACE_ID":
+                continue
+            sval = clean_id(val).upper()
+            if sval.startswith("G000UU") and sval != "G000000000" and sval not in unit_map:
+                add_issue("critical", "GRace.dbf", race_id, race_id, f"Поле {fn} расы {race_id} ссылается на несуществующего юнита {sval}.")
+
+    # Проверка GMabi.dbf и GLabi.dbf
+    for abi_fname in ("GMabi.dbf", "GLabi.dbf"):
+        abi_rows = load_dbf_data(os.path.join(DBF_DIR, abi_fname))
+        for r in abi_rows:
+            u_ref = clean_id(r.get("UNIT_ID")).upper()
+            if u_ref and u_ref not in ("G000000000", "G000UU0000") and u_ref not in unit_map:
+                add_issue("warning", abi_fname, u_ref, u_ref, f"В таблице {abi_fname} осталась запись для несуществующего юнита {u_ref}.")
+
+    # Проверка Gtransf.dbf (Призыв / Трансформация)
+    gtransf_rows = load_dbf_data(os.path.join(DBF_DIR, "Gtransf.dbf"))
+    transf_by_atk = {}
+    for r in gtransf_rows:
+        a_ref = clean_id(r.get("ATTACK_ID")).upper()
+        t_ref = clean_id(r.get("TRANSF_ID")).upper()
+        if a_ref and a_ref in att_map:
+            transf_by_atk.setdefault(a_ref, []).append(t_ref)
+        if t_ref and t_ref != "G000000000" and t_ref not in unit_map:
+            add_issue("critical", "Gtransf.dbf", a_ref, a_ref, f"Атака {a_ref} призывает/превращает в несуществующего юнита {t_ref}!")
+    for aid, r in att_map.items():
+        if int(r.get("CLASS") or 1) in (17, 21, 22) and not transf_by_atk.get(aid):
+            aname = txt_map.get(clean_id(r.get("NAME_TXT")).upper(), aid)
+            add_issue("critical", "Gtransf.dbf", aid, aname, f"У атаки призыва/трансформации {aid} («{aname}») не назначен ни один юнит в Gtransf.dbf!")
+
+    crit_cnt = sum(1 for x in issues if x["severity"] == "critical")
+    warn_cnt = sum(1 for x in issues if x["severity"] == "warning")
+    return {
+        "ok": True,
+        "critical_count": crit_cnt,
+        "warning_count": warn_cnt,
+        "total_units": len(unit_map),
+        "issues": issues,
+    }
+
+
+def launch_game_executable(exe_name):
+    """Безопасно запускает Discipl2.exe или ScenEdit.exe из текущей папки игры."""
+    allowed = {"discipl2.exe": "Discipl2.exe", "scenedit.exe": "ScenEdit.exe"}
+    key = exe_name.strip().lower()
+    if key not in allowed:
+        return False, "Недопустимый исполняемый файл."
+
+    target_name = allowed[key]
+    game_dir = root_cfg.GAME_DIR
+    if not os.path.isdir(game_dir):
+        return False, "Папка с игрой не найдена. Сначала выберите её в правом верхнем углу."
+
+    # Ищем файл без учёта регистра в корневой папке игры
+    found_path = None
+    for fname in os.listdir(game_dir):
+        if fname.lower() == key:
+            found_path = os.path.join(game_dir, fname)
+            break
+
+    if not found_path or not os.path.isfile(found_path):
+        return False, f"Файл {target_name} не найден в папке:\n{game_dir}"
+
+    subprocess.Popen([found_path], cwd=game_dir)
+    return True, f"Запущен {target_name}"
+
+
+def wait_for_server_ready(host, port, timeout=5.0):
+    import socket
+    import time
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=0.2):
+                return True
+        except OSError:
+            time.sleep(0.05)
+    return False
+
+
+def launch_desktop_window(url):
+    import webview
+    webview.create_window(
+        "D2UnitForge",
+        url,
+        width=1440,
+        height=860,
+        min_size=(1100, 700),
+        background_color="#0b0b0e",
+    )
+    webview.start()
+
+
+if __name__ == "__main__":
+    if getattr(sys, "stdout", None) is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if getattr(sys, "stderr", None) is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+    try:
+        root_cfg.ensure_zero_backup(root_cfg.GAME_DIR)
+        RES.build_indexes()
+        build_units_metadata()
+
+        port = 8000
+        server = ThreadingHTTPServer(("127.0.0.1", port), UnitForgeHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        wait_for_server_ready("127.0.0.1", port)
+
+        url = f"http://127.0.0.1:{port}/"
+        print(f"Запускаем окно программы: {url}")
+        launch_desktop_window(url)
+        server.shutdown()
+    except Exception:
+        import traceback
+        err_file = os.path.join(root_cfg.BASE_DIR, "D2UnitForge_error.log")
+        with open(err_file, "w", encoding="utf-8") as ef:
+            ef.write(traceback.format_exc())
