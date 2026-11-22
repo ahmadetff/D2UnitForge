@@ -1,0 +1,4 @@
+Pillow
+dbf
+dbfread
+pywebview

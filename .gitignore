@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+dist/
+build/
+*.build/
+*.dist/
+*.onefile-build/
+settings.json
+MODS/
+D2UnitForge_Backups/
+*.log
+Disciples2_Unit_Catalog.html
+Disciples2_Capitals.html
