@@ -663,12 +663,15 @@ class UnitForgeHandler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def _handle_post_error(self, exc):
+        import traceback
+        tb_str = traceback.format_exc()
+        _orig_print(tb_str)
         set_progress(False)
         if isinstance(exc, PermissionError) or getattr(exc, "errno", None) == 13 or "Permission denied" in str(exc):
             msg = "Доступ к файлам игры заблокирован!\n\nЗакройте игру (Discipl2.exe) и редактор карт (ScenEdit.exe) перед сохранением или восстановлением файлов."
             status = 423
         else:
-            msg = str(exc)
+            msg = f"{exc}\n\n{tb_str.splitlines()[-3] if len(tb_str.splitlines()) >= 3 else ''}"
             status = 500
         err = json.dumps({"ok": False, "message": msg}, ensure_ascii=False).encode("utf-8")
         self._send_bytes(err, "application/json; charset=utf-8", status=status)
@@ -2323,6 +2326,30 @@ def save_edited_unit(payload):
                     if field_name in adv_dbf and field_name in t_units.field_names:
                         preset_id = str(adv_dbf.get(field_name) or "").strip().lower()
                         extra_ow_fields[field_name] = preset_id if preset_id else "g000000000"
+            else:
+                gdyn_path = os.path.join(DBF_DIR, "GDynUpgr.DBF")
+                gdyn_all = load_dbf_data(gdyn_path)
+                existing_dyn_ids = {clean_id(r.get("UPGRADE_ID")).lower() for r in gdyn_all if clean_id(r.get("UPGRADE_ID"))}
+                t_dyn = dbf.Table(gdyn_path, codepage="cp866")
+                t_dyn.open(mode=dbf.READ_WRITE)
+                dyn_recs = list(t_dyn)
+                for field_name, cda_dict in [("DYN_UPG1", adv_dbf.get("CDA1") or {}), ("DYN_UPG2", adv_dbf.get("CDA2") or {})]:
+                    if dyn_recs and field_name in t_units.field_names:
+                        new_du_id = _next_free_dbf_id(existing_dyn_ids, "g000du")
+                        du_data = {f: dyn_recs[0][f] for f in t_dyn.field_names}
+                        du_data["UPGRADE_ID"] = new_du_id
+                        for col_k, val_v in cda_dict.items():
+                            if col_k not in du_data:
+                                continue
+                            num_v = int(val_v or 0)
+                            if col_k in ("REVIVE_C", "HEAL_C", "TRAINING_C"):
+                                du_data[col_k] = f"g{max(0, min(9999, num_v)):04d}:r0000:y0000:e0000:w0000"
+                            else:
+                                du_data[col_k] = num_v
+                        t_dyn.append(du_data)
+                        extra_ow_fields[field_name] = new_du_id
+                t_dyn.close()
+                root_cfg.ensure_dbf_integrity(gdyn_path)
             u_cat_ow = int(extra_ow_fields.get("UNIT_CAT", src_u_rec["UNIT_CAT"] or 0))
             if u_cat_ow != 2:
                 extra_ow_fields.update({"MOVE": 0, "SCOUT": None, "LEADERSHIP": None, "LEADER_CAT": None})

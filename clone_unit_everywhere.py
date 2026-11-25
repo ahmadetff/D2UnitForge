@@ -211,7 +211,8 @@ class BattleWdtHandler(MqdbBase):
             if all(merged[k] for k in ('attack_list', 'hit1_list', 'hit2_list', 'damaged_list', 'walk_list')):
                 break
 
-        hex_part = int(t_uid.replace("G000UU", ""), 16)
+        hex_tail = t_uid[6:] if len(t_uid) > 6 else t_uid[-4:]
+        hex_part = int(hex_tail, 16) if all(c in "0123456789ABCDEF" for c in hex_tail) else 0
         raw_id = self.units[t_uid]['raw_id'] if t_uid in self.units else (self.unit_prefix_mask | (hex_part & 0xFFFF))
         self.units[t_uid] = {'raw_id': raw_id, **merged}
         return True
