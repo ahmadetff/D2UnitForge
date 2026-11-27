@@ -358,9 +358,22 @@ class GraphicsFfHandler(MqdbBase):
                 return fid
         return None
 
+    def _resolve_donor_prefix(self, d_pref: str) -> str:
+        cands = [d_pref]
+        if d_pref[:4] in ("G000", "G001", "G002", "G003"):
+            for gp in ("G000", "G001", "G002", "G003"):
+                cp = gp + d_pref[4:]
+                if cp not in cands:
+                    cands.append(cp)
+        for cp in cands:
+            if any(name.startswith(cp) for name in self.files):
+                return cp
+        return d_pref
+
     def _duplicate_file_records(self, d_pref: str, t_pref: str) -> dict[str, int]:
         """Физически копирует MQRC-блоки файлов донора в новые блоки с уникальными FID."""
-        donor_fl = [(name, fid) for name, fid in self.files.items() if name.startswith(d_pref)]
+        real_d_pref = self._resolve_donor_prefix(d_pref)
+        donor_fl = [(name, fid) for name, fid in self.files.items() if name.startswith(real_d_pref)]
         if not donor_fl:
             return {}
 
@@ -368,7 +381,7 @@ class GraphicsFfHandler(MqdbBase):
         cloned_map = {}
 
         for name, old_fid in donor_fl:
-            new_name = t_pref + name[len(d_pref):]
+            new_name = t_pref + name[len(real_d_pref):]
             src_rec = self.all_records.get(old_fid)
             if not src_rec:
                 continue
@@ -405,9 +418,11 @@ class GraphicsFfHandler(MqdbBase):
         anims_id = self._find_system_file("ANIMS.OPT")
         if idx_id and anims_id:
             pref_pairs = [(d_pref, t_pref)]
-            if d_pref.startswith("G000") and t_pref.startswith("G000"):
-                for gp in ("G001", "G002", "G003"):
-                    pref_pairs.append((gp + d_pref[4:], gp + t_pref[4:]))
+            if d_pref[:4] in ("G000", "G001", "G002", "G003") and t_pref[:4] in ("G000", "G001", "G002", "G003"):
+                for gp in ("G000", "G001", "G002", "G003"):
+                    pair = (gp + d_pref[4:], gp + t_pref[4:])
+                    if pair not in pref_pairs:
+                        pref_pairs.append(pair)
             for dp, tp in pref_pairs:
                 donor_fl = [(name, fid) for name, fid in self.files.items() if name.startswith(dp)]
                 for name, fid in donor_fl:
@@ -418,11 +433,12 @@ class GraphicsFfHandler(MqdbBase):
         ev_idx_id = self._find_system_file("INDEX.OPT")
         ev_img_id = self._find_system_file("IMAGES.OPT")
         if ev_idx_id and ev_img_id:
-            cloned_map = self._duplicate_file_records(d_pref, t_pref)
+            real_d_pref = self._resolve_donor_prefix(d_pref)
+            cloned_map = self._duplicate_file_records(real_d_pref, t_pref)
             new_png_fid = next((fid for fname, fid in cloned_map.items() if fname.endswith(".PNG")), None)
             if new_png_fid is None:
                 return 0
-            return self._clone_events_ff(d_pref, t_pref, ev_idx_id, ev_img_id, new_png_fid)
+            return self._clone_events_ff(real_d_pref, t_pref, ev_idx_id, ev_img_id, new_png_fid)
 
         # 3. Обычные портреты (Faces.ff) — тоже создаем физические копии блоков
         cloned_map = self._duplicate_file_records(d_pref, t_pref)
@@ -435,9 +451,11 @@ class GraphicsFfHandler(MqdbBase):
         anims_buf = bytearray(anims_rec['raw_block'][:anims_rec['size']])
 
         pref_pairs = [(d_pref, t_pref)]
-        if d_pref.startswith("G000") and t_pref.startswith("G000"):
-            for gp in ("G001", "G002", "G003"):
-                pref_pairs.append((gp + d_pref[4:], gp + t_pref[4:]))
+        if d_pref[:4] in ("G000", "G001", "G002", "G003") and t_pref[:4] in ("G000", "G001", "G002", "G003"):
+            for gp in ("G000", "G001", "G002", "G003"):
+                pair = (gp + d_pref[4:], gp + t_pref[4:])
+                if pair not in pref_pairs:
+                    pref_pairs.append(pair)
 
         def _map_pref(s_up: str) -> str | None:
             for dp, tp in pref_pairs:
@@ -525,9 +543,12 @@ class GraphicsFfHandler(MqdbBase):
                 'a': a, 'b': b, 'c': c
             })
 
-        donor_bytes = d_pref.encode('ascii') + b'\x00'
-        pos_in_img = img_buf.find(donor_bytes)
-        donor_rec = next((r for r in records if r['name'] == d_pref), None)
+        donor_bytes_up = d_pref.upper().encode('ascii') + b'\x00'
+        donor_bytes_low = d_pref.lower().encode('ascii') + b'\x00'
+        pos_in_img = img_buf.find(donor_bytes_up)
+        if pos_in_img == -1:
+            pos_in_img = img_buf.find(donor_bytes_low)
+        donor_rec = next((r for r in records if r['name'] == d_pref.upper()), None)
 
         if pos_in_img == -1 or not donor_rec:
             return 0

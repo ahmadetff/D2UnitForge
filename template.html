@@ -2942,13 +2942,25 @@
                 ...leaderPayload
             } : null;
 
-            const origPortDonor = (currentOpenedUnit.raw_dbf?.port_donor || currentOpenedUnit.id || '').toUpperCase();
+            const origUidUp = (currentOpenedUnit.id || '').toUpperCase();
+            const origPortDonor = (currentOpenedUnit.raw_dbf?.port_donor || origUidUp).toUpperCase();
+            const origBatDonor = (currentOpenedUnit.raw_dbf?.bat_donor || origUidUp).toUpperCase();
+            const origVoiceDonor = (currentOpenedUnit.raw_dbf?.voice_donor || origUidUp).toUpperCase();
+
             const curFaceDonor = (draftAssets.face || origPortDonor).toUpperCase();
-            const assetsPayload = (isAdvancedEdit || curFaceDonor !== origPortDonor) ? {
+            const curBatDonor = (document.getElementById('adv-asset-battle')?.value || draftAssets.battle || origBatDonor).toUpperCase();
+            const curIsoDonor = (document.getElementById('adv-asset-iso')?.value || draftAssets.iso || origBatDonor).toUpperCase();
+            const curSoundDonor = (document.getElementById('adv-asset-sound')?.value || draftAssets.sound || origVoiceDonor).toUpperCase();
+
+            const isAssetsDirty = Boolean(currentOpenedUnit.is_create_template)
+                || (curFaceDonor !== origPortDonor)
+                || (isAdvancedEdit && (curBatDonor !== origBatDonor || curIsoDonor !== origBatDonor || curSoundDonor !== origVoiceDonor));
+
+            const assetsPayload = isAssetsDirty ? {
                 face: curFaceDonor,
-                battle: (document.getElementById('adv-asset-battle')?.value || draftAssets.battle || curFaceDonor).toUpperCase(),
-                iso: (document.getElementById('adv-asset-iso')?.value || draftAssets.iso || curFaceDonor).toUpperCase(),
-                sound: (document.getElementById('adv-asset-sound')?.value || draftAssets.sound || '').toUpperCase(),
+                battle: curBatDonor,
+                iso: curIsoDonor,
+                sound: curSoundDonor,
             } : null;
 
             const capCtxToReturn = pendingCapitalContext;
