@@ -968,6 +968,10 @@
             <button id="btn-validate-db" class="drawer-btn" onclick="openDbValidator()" title="Проверить таблицы DBF и архивы на ошибки, битые ссылки и причины вылетов">
                 <span>🩺 Целостность файлов</span>
             </button>
+            <button id="btn-check-updates" class="drawer-btn" onclick="openUpdateModal()" title="Проверить наличие новой версии на GitHub">
+                <span>🔄 Обновления</span>
+                <span id="upd-badge-ver" style="font-size:0.78em; color:#888; font-family:monospace;"></span>
+            </button>
         </div>
     </aside>
 
@@ -1010,7 +1014,10 @@
         <div class="details-content" style="align-items: flex-start;">
             <div class="details-columns-wrap">
                 <div class="details-left" style="flex: 1.1; text-align: center;">
-                    <img id="det-portrait" class="portrait" src="" alt="Portrait">
+                    <div style="position:relative; display:inline-block;">
+                        <img id="det-portrait" class="portrait" src="" alt="Portrait">
+                        <button type="button" id="btn-open-portrait-studio" onclick="openPortraitStudio()" title="Загрузить свой портрет (PNG/JPG) с рамкой расы" style="display:none; position:absolute; bottom:10px; left:50%; transform:translateX(-50%); white-space:nowrap; background:rgba(15,15,22,0.92); color:#f1c40f; border:1px solid #f1c40f; border-radius:6px; padding:5px 12px; font-size:0.8em; font-weight:bold; cursor:pointer; box-shadow:0 2px 10px rgba(0,0,0,0.75); z-index:4;">🖼 Свой портрет</button>
+                    </div>
                     <div id="det-portrait-placeholder" class="portrait-placeholder">
                         <div class="plus-sign">+</div>
                         <div class="plus-text">Выбрать портрет</div>
@@ -1549,7 +1556,17 @@
             if (!unit) return;
             const dyn = unit.dyn_upgr || {};
 
-            document.getElementById('det-stats').innerHTML = renderKvRows(Object.entries(unit.stats), dyn);
+            let statsHtml = renderKvRows(Object.entries(unit.stats), dyn);
+            if (Array.isArray(unit.unit_modif_descs) && unit.unit_modif_descs.length > 0) {
+                const modItems = unit.unit_modif_descs.map(d => `• ${d}`).join('<br>');
+                statsHtml += `
+                    <div style="display: flex; justify-content: space-between; padding: 5px 0 2px; border-top: 1px dashed rgba(241,196,15,0.28); margin-top: 4px;">
+                        <span style="color: #f1c40f; font-weight: 600;">Особенности:</span>
+                        <span style="color: #f1c40f; font-size: 0.9em; line-height: 1.35; text-align: right; max-width: 68%;">${modItems}</span>
+                    </div>
+                `;
+            }
+            document.getElementById('det-stats').innerHTML = statsHtml;
 
             const atkDiv = document.getElementById('det-attacks');
             if (!unit.attacks || unit.attacks.length === 0) {
@@ -1568,7 +1585,8 @@
                     const dispSource = useAltStats ? (srcNameMap[Number(statSrc.source_id ?? 0)] || atk.source) : atk.source;
                     const dispReachId = Number(statSrc.reach_id ?? atk.reach_id ?? 3);
                     const dispReach = useAltStats ? (rchNameMap[dispReachId] || atk.reach) : atk.reach;
-                    const dispTargets = useAltStats ? (dispReachId === 1 ? 6 : 1) : atk.targets;
+                    const reachEntry = EDIT_REACHES.find(item => Number(item[0]) === dispReachId);
+                    const dispTargets = useAltStats ? (reachEntry?.[2] || (dispReachId === 1 ? 6 : 1)) : atk.targets;
 
                     const atkBonuses = {
                         "Точность": dyn["Точность"],
@@ -1587,6 +1605,20 @@
                         ["Зона поражения", dispReach],
                         ["Целей", dispTargets],
                     ];
+                    if (Number(statSrc.crit_power || 0) > 0) {
+                        const cDam = Number(statSrc.crit_dam || 0);
+                        rows.push(["Крит. удар", `шанс ${statSrc.crit_power}%${cDam > 0 ? ` (+${cDam}% урона)` : ''}`]);
+                    } else if (statSrc.crit_hit) {
+                        rows.push(["Крит. удар", "Да (CRIT_HIT)"]);
+                    }
+                    if ((statSrc.dam_ratio !== undefined && Number(statSrc.dam_ratio) !== 100) || statSrc.dam_split) {
+                        const parts = [];
+                        if (statSrc.dam_ratio !== undefined && Number(statSrc.dam_ratio) !== 100) {
+                            parts.push(`${statSrc.dam_ratio}%${statSrc.dr_repeat ? ' (повторно)' : ''}`);
+                        }
+                        if (statSrc.dam_split) parts.push('делится поровну');
+                        rows.push(["Урон по втор. целям", parts.join(', ')]);
+                    }
                     return `<div style="${idx > 0 ? 'margin-top: 12px; padding-top: 10px; border-top: 1px dashed #444;' : ''}">${renderKvRows(rows, atkBonuses)}</div>`;
                 }).join('');
             }
@@ -1619,6 +1651,16 @@
         let pendingCapitalContext = null;
         let draftAttacks = [];
         let draftAssets = { face: "", battle: "", iso: "", sound: "" };
+        let orphanAssetsCache = { faces: [], battles: [], voices: [] };
+
+        async function loadOrphanAssets() {
+            try {
+                const r = await fetch('/api/orphan_assets?t=' + Date.now());
+                if (r.ok) {
+                    orphanAssetsCache = await r.json();
+                }
+            } catch (e) {}
+        }
 
         const RACE_OPTIONS = [
             ["G000RR0000", "Империя"],
@@ -1644,6 +1686,16 @@
             }
             renderUnitEditPanels();
         }
+        function updateUModifHint(idx) {
+            const inp = document.getElementById(`edit-umodif-${idx}`);
+            const hint = document.getElementById(`edit-umodif-hint-${idx}`);
+            if (!inp || !hint) return;
+            const v = inp.value.trim().toUpperCase();
+            const found = EDIT_UNIT_MODIFS.find(([mid]) => mid === v);
+            const txt = found ? found.at(1) : (v || 'Пусто');
+            hint.innerText = txt;
+            hint.title = txt;
+        }
 
         function handleConfirmUnitEdit() {
             if (currentOpenedUnit && currentOpenedUnit.is_create_template) {
@@ -1661,24 +1713,33 @@
                 const portPh = document.getElementById('det-portrait-placeholder');
                 portPh.style.display = 'none';
                 portImg.style.display = 'inline-block';
-                portImg.src = donorUnit?.portrait || `/api/portrait/${donorUid}`;
+                const basePort = donorUnit?.portrait || `/api/portrait/${donorUid}`;
+                portImg.src = `${basePort}?t=${catalogCacheBust}`;
             } else if (kind === 'battle') {
                 const animCont = document.getElementById('det-anim-container');
                 const animImg = document.getElementById('det-anim');
-                animImg.src = donorUnit?.battle_anim || `/api/battle/${donorUid}`;
+                const baseBat = donorUnit?.battle_anim || `/api/battle/${donorUid}`;
+                animImg.src = `${baseBat}?t=${catalogCacheBust}`;
                 animCont.style.display = 'block';
             } else if (kind === 'sound') {
-                currentVoiceData = donorUnit?.voice || (donorUid ? `/api/voice/${donorUid}` : '');
+                const baseVoice = donorUnit?.voice || (donorUid ? `/api/voice/${donorUid}` : '');
+                currentVoiceData = baseVoice ? `${baseVoice}?t=${catalogCacheBust}` : '';
                 if (currentVoiceData) playUnitVoice(currentVoiceData);
             }
         }
 
-        const EDIT_SOURCES = [
+        let EDIT_SOURCES = [
             [0, "Оружие"], [1, "Разум"], [2, "Жизнь"], [3, "Смерть"],
             [4, "Огонь"], [5, "Вода"], [6, "Земля"], [7, "Воздух"]
         ];
-        const EDIT_REACHES = [
-            [3, "Соседний воин"], [2, "Любой воин"], [1, "Все воины"]
+        let HAS_GIMMUC = false;
+        let EDIT_IMMU_CLASSES = [];
+        let HAS_GUMODIF = false;
+        let EDIT_UNIT_MODIFS = [];
+        let HAS_EXT_ATTACK_COLS = false;
+        let isExtendedReaches = false;
+        let EDIT_REACHES = [
+            [3, "Соседний воин", "1"], [2, "Любой воин", "1"], [1, "Все воины", "6"]
         ];
 
         const ATTACK_CLASSES = [
@@ -1800,7 +1861,28 @@
 
             const buildTransfBlockHtml = (atkIdx, clsNum, transfList) => renderTransfSection(atkIdx, clsNum, transfList, false);
 
-            const buildAltAttackEditorHtml = (atkIdx, curAltId, altData) => {
+            const buildExtCritSplashHtml = (prefix, dObj) => {
+             if (!HAS_EXT_ATTACK_COLS) return '';
+             const cp = Number(dObj?.crit_power || 0);
+             const cd = Number(dObj?.crit_dam || 0);
+             const dr = (dObj?.dam_ratio !== undefined && dObj?.dam_ratio !== null) ? Number(dObj.dam_ratio) : 100;
+             const rep = Boolean(dObj?.dr_repeat);
+             const spl = Boolean(dObj?.dam_split);
+             return `
+                 <div style="grid-column: 1 / -1; margin-top:4px; padding:7px 8px; background:rgba(241,196,15,0.05); border:1px dashed rgba(241,196,15,0.3); border-radius:6px; display:grid; grid-template-columns:1fr 1fr; gap:6px 12px;">
+                     <div style="grid-column: 1 / -1; color:#f1c40f; font-weight:bold; font-size:0.84em;">💥 Крит и урон по вторичным целям (мод):</div>
+                     <div class="adv-row"><span style="color:#aaa;">Шанс крита % (CRIT_POWER):</span><input type="number" id="${prefix}-cpwr" class="u-edit-input u-edit-num" min="0" max="100" value="${cp}"></div>
+                     <div class="adv-row"><span style="color:#aaa;">Бонус крит. урона % (CRIT_DAM):</span><input type="number" id="${prefix}-cdam" class="u-edit-input u-edit-num" min="0" max="999" value="${cd}"></div>
+                     <div class="adv-row"><span style="color:#aaa;">Урон по втор. целям % (DAM_RATIO):</span><input type="number" id="${prefix}-drat" class="u-edit-input u-edit-num" min="0" max="999" value="${dr}"></div>
+                     <div class="adv-row" style="justify-content:flex-start; gap:12px;">
+                         <label style="display:flex; align-items:center; gap:4px; color:#bbb; font-size:0.86em; cursor:pointer;"><input type="checkbox" id="${prefix}-drep" ${rep ? 'checked' : ''}> Повторно (DR_REPEAT)</label>
+                         <label style="display:flex; align-items:center; gap:4px; color:#bbb; font-size:0.86em; cursor:pointer;"><input type="checkbox" id="${prefix}-dspl" ${spl ? 'checked' : ''}> Делить поровну (DAM_SPLIT)</label>
+                     </div>
+                 </div>
+             `;
+         };
+
+         const buildAltAttackEditorHtml = (atkIdx, curAltId, altData) => {
                 if (!curAltId || curAltId === 'G000000000') return '';
                 const basePreset = allAttacks.find(a => (a.id || '').toUpperCase() === curAltId) || {};
                 const d = altData || {
@@ -1869,7 +1951,11 @@
                             <div class="adv-row" style="grid-column: 1 / -1;"><span style="color:#aaa;">Тип альт. атаки (CLASS):</span><select id="edit-alt-cls-${atkIdx}" class="u-edit-input" style="max-width:240px;" onchange="onChangeAltAttackClass(${atkIdx}, this.value)">${aClsOpts}</select></div>
                             ${buildBoostLevelHtml(atkIdx, aCls, d.atk_level || 1, true)}
                             ${altTransfHtml}
-                            <div class="adv-row" style="grid-column: 1 / -1; justify-content: flex-start; gap: 8px;"><span style="color:#aaa;">Бесконечная (INFINITE):</span><input type="checkbox" id="edit-alt-inf-${atkIdx}" ${d.infinite ? 'checked' : ''}></div>
+                            <div class="adv-row" style="grid-column: 1 / -1; justify-content: flex-start; gap: 16px;">
+                                <label style="display:flex; align-items:center; gap:6px; color:#aaa; cursor:pointer;">Бесконечная (INFINITE): <input type="checkbox" id="edit-alt-inf-${atkIdx}" ${d.infinite ? 'checked' : ''}></label>
+                                <label style="display:flex; align-items:center; gap:6px; color:#f1c40f; cursor:pointer;">Крит. удар (CRIT_HIT): <input type="checkbox" id="edit-alt-crit-${atkIdx}" ${d.crit_hit ? 'checked' : ''}></label>
+                            </div>
+                            ${buildExtCritSplashHtml(`edit-alt-${atkIdx}`, d)}
                             ${aCls === 24 ? `${aWardSel(1, d.ward1)}${aWardSel(2, d.ward2)}${aWardSel(3, d.ward3)}${aWardSel(4, d.ward4)}` : ''}
                         </div>
                     </div>
@@ -1940,12 +2026,16 @@
                                 </div>
                                 ${buildBoostLevelHtml(idx, Number(atk.atk_class || 1), atk.atk_level || 1, false)}
                                 ${buildTransfBlockHtml(idx, Number(atk.atk_class || 1), atk.transf_units || [])}
-                                <div class="adv-row" style="justify-content: flex-start; gap: 8px;"><span style="color:#aaa;">Бесконечная (INFINITE):</span><input type="checkbox" id="edit-atk-inf-${idx}" ${atk.infinite ? 'checked' : ''}></div>
+                                <div class="adv-row" style="justify-content: flex-start; gap: 14px; flex-wrap: wrap;">
+                                    <label style="display:flex; align-items:center; gap:6px; color:#aaa; cursor:pointer;">Бесконечная (INFINITE): <input type="checkbox" id="edit-atk-inf-${idx}" ${atk.infinite ? 'checked' : ''}></label>
+                                    <label style="display:flex; align-items:center; gap:6px; color:#f1c40f; cursor:pointer;">Крит. удар (CRIT_HIT): <input type="checkbox" id="edit-atk-crit-${idx}" ${atk.crit_hit ? 'checked' : ''}></label>
+                                </div>
                                 ${idx === 0 ? `
                                     <div class="adv-row" style="justify-content: flex-end; gap: 10px;"><span style="color:#aaa; white-space:nowrap;">ALT_ATTACK:</span><select id="edit-atk-alt-${idx}" class="u-edit-input searchable-select" style="max-width:210px;" onchange="onSelectAltAttack(${idx}, this.value)">${altOpts}</select></div>
                                     <div style="grid-column: 1 / -1; color:#888; font-size:0.78em;">💡 В движке Disciples 2 поле ALT_ATTACK работает только для классов <b>20 (Двойник)</b> и <b>21 (Превращение)</b>. Для обычных атак используйте кнопку «+ Добавить 2-ю атаку».</div>
                                     ${buildAltAttackEditorHtml(idx, curAlt, atk.alt_attack_data)}
                                 ` : ''}
+                                ${buildExtCritSplashHtml(`edit-atk-${idx}`, atk)}
                                 ${curCls === 24 ? `${wardSelect(1, atk.ward1)}${wardSelect(2, atk.ward2)}${wardSelect(3, atk.ward3)}${wardSelect(4, atk.ward4)}` : ''}
                             </div>
                         </div>
@@ -1985,9 +2075,9 @@
                             <span style="color:#999; font-weight:600;">Источник:</span>
                             <select id="edit-atk-src-${idx}" class="u-edit-input">${srcOpts}</select>
                         </div>
-                        <div style="display:flex; justify-content:space-between; align-items:center; padding:3px 0;">
+                        <div style="display:flex; justify-content:space-between; align-items:center; padding:3px 0; gap:8px;">
                             <span style="color:#999; font-weight:600;">${idx === 1 ? 'Зона поражения (как у 1-й):' : 'Зона поражения (REACH):'}</span>
-                            <select id="edit-atk-rch-${idx}" class="u-edit-input" ${idx === 1 ? 'disabled style="opacity:0.55; cursor:not-allowed;" title="Зона поражения 2-й атаки всегда совпадает с 1-й атакой"' : `onchange="const atk2R=document.getElementById('edit-atk-rch-1'); if(atk2R) atk2R.value=this.value;"`}>${rchOpts}</select>
+                            <select id="edit-atk-rch-${idx}" class="u-edit-input ${isExtendedReaches && idx === 0 ? 'searchable-select' : ''}" style="max-width:260px;" ${idx === 1 ? 'disabled style="opacity:0.55; cursor:not-allowed;" title="Зона поражения 2-й атаки всегда совпадает с 1-й атакой"' : `onchange="const atk2R=document.getElementById('edit-atk-rch-1'); if(atk2R) atk2R.value=this.value;"`}>${rchOpts}</select>
                         </div>
                         ${advAtkHtml}
                     </div>
@@ -2256,7 +2346,7 @@
             [5, "5 - Нейтралы"]
         ];
         const CDA_FIELDS = [
-            ["HP", "HIT_POINT"], ["Броня", "ARMOR"], ["Урон", "DAMAGE"], ["Инициатива", "INITIATIVE"],
+            ["HP", "HIT_POINT"], ["Броня", "ARMOR"], ["Точность", "POWER"], ["Урон", "DAMAGE"], ["Инициатива", "INITIATIVE"],
             ["Хил", "HEAL"], ["Движение", "MOVE"], ["Опыт до ур.", "XP_NEXT"], ["Опыт за уб.", "XP_KILLED"],
             ["Стоим. воскр.", "REVIVE_C"], ["Стоим. леч.", "HEAL_C"], ["Стоим. тренир.", "TRAINING_C"]
         ];
@@ -2293,6 +2383,7 @@
             const initHp = document.getElementById('edit-u-hp')?.value || currentOpenedUnit.stats['ОЗ'] || 100;
             const initArmor = document.getElementById('edit-u-armor')?.value || currentOpenedUnit.stats['Броня'] || 0;
             const immuMap = currentOpenedUnit.immu_map || {};
+            const immuClassMap = currentOpenedUnit.immu_class_map || {};
 
             const immuRowsHtml = EDIT_SOURCES.map(([sid, sname]) => {
                 const curCat = Number(document.getElementById(`edit-immu-${sid}`)?.value || immuMap[sid] || immuMap[String(sid)] || 1);
@@ -2307,6 +2398,29 @@
                     </div>
                 `;
             }).join('');
+
+            let immuClassSectionHtml = '';
+            if (HAS_GIMMUC && EDIT_IMMU_CLASSES.length > 0) {
+                const clsRows = EDIT_IMMU_CLASSES.map(([cid, cname]) => {
+                    const curCat = Number(document.getElementById(`edit-immuc-${cid}`)?.value || immuClassMap[cid] || immuClassMap[String(cid)] || 1);
+                    return `
+                        <div style="display:flex; justify-content:space-between; align-items:center; padding:2px 0; font-size:0.86em;">
+                            <span style="color:#bbb;">${cname}:</span>
+                            <select id="edit-immuc-${cid}" class="u-edit-input" style="padding:2px 6px; font-size:0.9em;">
+                                <option value="1" ${curCat === 1 ? 'selected' : ''}>Нет</option>
+                                <option value="2" ${curCat === 2 ? 'selected' : ''}>Стойкость</option>
+                                <option value="3" ${curCat === 3 ? 'selected' : ''}>Иммунитет</option>
+                            </select>
+                        </div>
+                    `;
+                }).join('');
+                immuClassSectionHtml = `
+                    <div style="grid-column: 1 / -1; margin-top:6px; padding-top:6px; border-top:1px dashed #3a3a4a; color:#d291ff; font-weight:bold; font-size:0.84em;">
+                        По типам атак (GimmuC.dbf):
+                    </div>
+                    ${clsRows}
+                `;
+            }
 
             let advUnitStatsHtml = '';
             if (isAdvancedEdit) {
@@ -2417,7 +2531,34 @@
                     <summary style="cursor:pointer; color:#f1c40f; font-weight:600; font-size:0.92em; user-select:none;">⚙ Настроить иммунитет и стойкость</summary>
                     <div style="margin-top:6px; padding:6px 8px; background:rgba(0,0,0,0.35); border-radius:6px; display:grid; grid-template-columns:1fr 1fr; gap:4px 14px;">
                         ${immuRowsHtml}
+                        ${immuClassSectionHtml}
                     </div>
+                    ${HAS_GUMODIF ? (() => {
+                        const uModifs = currentOpenedUnit.unit_modifs || ["", "", "", "", "", ""];
+                        const dlOpts = EDIT_UNIT_MODIFS.map(([mid, label]) => `<option value="${mid}">${label}</option>`).join('');
+                        const slotInputs = [0, 1, 2, 3, 4, 5].map(idx => {
+                            const curVal = document.getElementById(`edit-umodif-${idx}`)?.value ?? (uModifs.at(idx) || "");
+                            const found = EDIT_UNIT_MODIFS.find(([mid]) => mid === curVal.toUpperCase());
+                            const hintTxt = found ? found.at(1) : (curVal ? curVal : 'Пусто');
+                            return `
+                                <div style="display:flex; flex-direction:column; gap:2px; padding:4px 6px; background:rgba(255,255,255,0.03); border-radius:5px; border:1px solid #2b2b38;">
+                                    <div style="display:flex; gap:5px; align-items:center;">
+                                        <span style="color:#888; font-size:0.8em; min-width:52px;">Слот ${idx + 1}:</span>
+                                        <input type="text" id="edit-umodif-${idx}" list="ps-umodifs-datalist" value="${curVal}" placeholder="Поиск по описанию или ID..." class="u-edit-input" style="flex:1; padding:3px 7px; font-size:0.85em;" oninput="updateUModifHint(${idx})">
+                                        <button type="button" class="btn-back" style="margin-top:0; padding:2px 7px; font-size:0.8em;" title="Очистить слот" onclick="document.getElementById('edit-umodif-${idx}').value=''; updateUModifHint(${idx});">✕</button>
+                                    </div>
+                                    <div id="edit-umodif-hint-${idx}" style="font-size:0.78em; color:#f1c40f; padding-left:57px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${hintTxt}">${hintTxt}</div>
+                                </div>
+                            `;
+                        }).join('');
+                        return `
+                            <datalist id="ps-umodifs-datalist">${dlOpts}</datalist>
+                            <div style="margin-top:8px; padding:8px; background:rgba(241,196,15,0.05); border:1px solid rgba(241,196,15,0.25); border-radius:6px;">
+                                <div style="color:#f1c40f; font-weight:bold; font-size:0.86em; margin-bottom:6px;">✨ Пассивные модификаторы юнита (GUmodif.dbf):</div>
+                                <div style="display:flex; flex-direction:column; gap:5px;">${slotInputs}</div>
+                            </div>
+                        `;
+                    })() : ''}
                 </details>
                 ${advUnitStatsHtml}
             `;
@@ -2426,12 +2567,19 @@
 
             const advLeft = document.getElementById('det-adv-left');
             if (isAdvancedEdit) {
-                const buildOpts = (pool, kind) => [...pool]
-                    .sort((a, b) => (a.name || '').localeCompare(b.name || '', 'ru'))
-                    .map(u => {
-                        const sel = (draftAssets[kind] === u.id) ? 'selected' : '';
-                        return `<option value="${u.id}" ${sel}>${u.name} (${u.id})</option>`;
+                const buildOpts = (pool, kind, extraIds = []) => {
+                    const mainHtml = [...pool]
+                        .sort((a, b) => (a.name || '').localeCompare(b.name || '', 'ru'))
+                        .map(u => {
+                            const sel = (draftAssets[kind] === u.id) ? 'selected' : '';
+                            return `<option value="${u.id}" ${sel}>${u.name} (${u.id})</option>`;
+                        }).join('');
+                    const orphanHtml = (extraIds || []).map(oid => {
+                        const sel = (draftAssets[kind] === oid) ? 'selected' : '';
+                        return `<option value="${oid}" ${sel}>✨ Свободный ресурс (${oid})</option>`;
                     }).join('');
+                    return mainHtml + orphanHtml;
+                };
                 const leadersOnly = allUnits.filter(u => u.is_leader).sort((a, b) => (a.name || '').localeCompare(b.name || '', 'ru'));
                 if (leadersOnly.length > 0 && !leadersOnly.some(u => u.id === draftAssets.iso)) {
                     draftAssets.iso = leadersOnly[0].id;
@@ -2441,9 +2589,9 @@
                         <h4>Визуал (.ff) и Звуки (.wdt / .wdb)</h4>
                         <div style="font-size:0.78em; color:#f1c40f; margin-bottom:6px;">💡 Нажмите на портрет юнита выше, чтобы сменить лицо (Faces + Events)</div>
                         <div style="display:flex; flex-direction:column; gap:6px; font-size:0.86em;">
-                            <div class="adv-row"><span style="color:#aaa;">Бой (BatUnits.ff):</span><select id="adv-asset-battle" class="u-edit-input searchable-select" style="max-width:190px;" onchange="onChangeAssetDonor('battle', this.value)">${buildOpts(allUnits, 'battle')}</select></div>
+                            <div class="adv-row"><span style="color:#aaa;">Бой (BatUnits.ff):</span><select id="adv-asset-battle" class="u-edit-input searchable-select" style="max-width:190px;" onchange="onChangeAssetDonor('battle', this.value)">${buildOpts(allUnits, 'battle', orphanAssetsCache.battles)}</select></div>
                             <div class="adv-row"><span style="color:#aaa;">Карта (ISOUnit.ff — лидеры):</span><select id="adv-asset-iso" class="u-edit-input searchable-select" style="max-width:190px;" onchange="onChangeAssetDonor('iso', this.value)">${buildOpts(leadersOnly, 'iso')}</select></div>
-                            <div class="adv-row"><span style="color:#aaa;">Звук / Голос (WDT/WDB):</span><select id="adv-asset-sound" class="u-edit-input searchable-select" style="max-width:190px;" onchange="onChangeAssetDonor('sound', this.value)"><option value="">— Без озвучки / стандарт —</option>${buildOpts(allUnits, 'sound')}</select></div>
+                            <div class="adv-row"><span style="color:#aaa;">Звук / Голос (WDT/WDB):</span><select id="adv-asset-sound" class="u-edit-input searchable-select" style="max-width:190px;" onchange="onChangeAssetDonor('sound', this.value)"><option value="">— Без озвучки / стандарт —</option>${buildOpts(allUnits, 'sound', orphanAssetsCache.voices)}</select></div>
                         </div>
                     </div>
                 `;
@@ -2591,10 +2739,14 @@
                 }
 
                 const emptyOpt = isLeaderCat ? '' : '<option value="">— Без озвучки / стандарт —</option>';
+                const orphanVoiceOpts = isLeaderCat ? '' : (orphanAssetsCache.voices || []).map(oid => {
+                    const sel = (curSound === oid) ? 'selected' : '';
+                    return `<option value="${oid}" ${sel}>✨ Свободный звук (${oid})</option>`;
+                }).join('');
                 soundEl.innerHTML = emptyOpt + sortedPool.map(u => {
                     const sel = (curSound === u.id) ? 'selected' : '';
                     return `<option value="${u.id}" ${sel}>${u.name} (${u.id})</option>`;
-                }).join('');
+                }).join('') + orphanVoiceOpts;
 
                 // Сбрасываем кэш поискового инпута над списком звуков, чтобы фильтр искал по обновлённому списку
                 if (soundEl.dataset.hasSearchBox === '1') {
@@ -2699,7 +2851,7 @@
             }
         }
 
-        function openPortraitPicker() {
+        async function openPortraitPicker() {
             if (!isEditingUnit) return;
             document.getElementById('port-picker-search').value = '';
             const wantSmall = getCurrentEditingIsSmall();
@@ -2709,6 +2861,7 @@
                     ? "Выберите портрет (1 клетка — Малый юнит)"
                     : "Выберите портрет (2 клетки — Большой юнит)";
             }
+            await loadOrphanAssets();
             renderPortraitGrid();
             document.getElementById('portrait-picker-modal').style.display = 'flex';
             document.getElementById('port-picker-search').focus();
@@ -2728,12 +2881,25 @@
                 if (uSmall !== wantSmall) return false;
                 return !q || u.name.toLowerCase().includes(q) || u.id.toLowerCase().includes(q);
             });
-            grid.innerHTML = list.map(u => `
+            const orphans = (orphanAssetsCache.faces || []).filter(oid => {
+                return !q || oid.toLowerCase().includes(q) || 'свободный ресурс архив'.includes(q);
+            });
+
+            const unitTiles = list.map(u => `
                 <div class="port-tile" onclick="selectPortraitDonor('${u.id}')">
-                    <img src="${u.portrait}" alt="" loading="lazy">
+                    <img src="${u.portrait}?t=${catalogCacheBust}" alt="" loading="lazy">
                     <div class="pt-name">${u.name}</div>
                 </div>
             `).join('');
+
+            const orphanTiles = orphans.map(oid => `
+                <div class="port-tile" style="border-color: rgba(46, 204, 113, 0.55);" onclick="selectPortraitDonor('${oid}')" title="Непривязанный портрет из архива (${oid})">
+                    <img src="/api/portrait/${oid}?t=${catalogCacheBust}" alt="" loading="lazy">
+                    <div class="pt-name" style="color:#2ecc71;">✨ ${oid}</div>
+                </div>
+            `).join('');
+
+            grid.innerHTML = unitTiles + orphanTiles;
         }
 
         function selectPortraitDonor(donorUid) {
@@ -2746,10 +2912,11 @@
             closePortraitPicker();
         }
 
-        function startUnitEditMode(opts = {}) {
+        async function startUnitEditMode(opts = {}) {
             if (!currentOpenedUnit) return;
             isEditingUnit = true;
             pendingCapitalContext = opts.capitalContext || null;
+            await loadOrphanAssets();
 
             const portImg = document.getElementById('det-portrait');
             const portPh = document.getElementById('det-portrait-placeholder');
@@ -2759,7 +2926,11 @@
                 portImg.onclick = openPortraitPicker;
             }
             if (portPh) {
-                portPh.onclick = openPortraitPicker;
+              portPh.onclick = openPortraitPicker;
+            }
+            const btnPortStudioEdit = document.getElementById('btn-open-portrait-studio');
+            if (btnPortStudioEdit) {
+              btnPortStudioEdit.style.display = currentOpenedUnit.is_create_template ? 'none' : 'inline-block';
             }
 
             const isNewTemplate = Boolean(currentOpenedUnit.is_create_template);
@@ -2803,6 +2974,8 @@
             pendingCapitalContext = null;
             const portImg = document.getElementById('det-portrait');
             if (portImg) { portImg.classList.remove('editable-port'); portImg.onclick = null; }
+            const btnPortStudioCancel = document.getElementById('btn-open-portrait-studio');
+            if (btnPortStudioCancel) btnPortStudioCancel.style.display = 'none';
             syncEditLayoutPosition();
             document.querySelector('.details-content').classList.remove('adv-wide');
             document.getElementById('det-adv-left').innerHTML = '';
@@ -2848,6 +3021,16 @@
                 const val = parseInt(document.getElementById(`edit-immu-${sid}`)?.value) || 1;
                 if (val === 2 || val === 3) immuPayload[sid] = val;
             });
+            const immuClassPayload = {};
+            if (HAS_GIMMUC) {
+                EDIT_IMMU_CLASSES.forEach(([cid]) => {
+                    const val = parseInt(document.getElementById(`edit-immuc-${cid}`)?.value) || 1;
+                    if (val === 2 || val === 3) immuClassPayload[cid] = val;
+                });
+            }
+            const unitModifsPayload = HAS_GUMODIF
+                ? [0, 1, 2, 3, 4, 5].map(i => (document.getElementById(`edit-umodif-${i}`)?.value || '').trim().toUpperCase())
+                : undefined;
 
             const minLeadSubmit = getCurrentEditingIsSmall() ? 1 : 2;
             const rawLeadVal = parseInt(document.getElementById('edit-ldr-lead')?.value ?? 3, 10);
@@ -2872,6 +3055,7 @@
                     baseObj.atk_class = parseInt(document.getElementById(`edit-atk-cls-${idx}`)?.value) || 1;
                     baseObj.atk_level = parseInt(document.getElementById(`edit-atk-lvl-boost-${idx}`)?.value) || atk.atk_level || 1;
                     baseObj.infinite = Boolean(document.getElementById(`edit-atk-inf-${idx}`)?.checked);
+                    baseObj.crit_hit = Boolean(document.getElementById(`edit-atk-crit-${idx}`)?.checked);
                     baseObj.alt_attack = document.getElementById(`edit-atk-alt-${idx}`)?.value.trim() || 'G000000000';
                     baseObj.alt_attack_name = document.getElementById(`edit-atk-alt-name-${idx}`)?.value.trim() || '';
                     if (idx === 0 && baseObj.alt_attack.toUpperCase() !== 'G000000000') {
@@ -2887,6 +3071,7 @@
                             atk_class: altCls,
                             atk_level: parseInt(document.getElementById(`edit-alt-lvl-boost-${idx}`)?.value, 10) || (atk.alt_attack_data?.atk_level) || 1,
                             infinite: Boolean(document.getElementById(`edit-alt-inf-${idx}`)?.checked),
+                            crit_hit: Boolean(document.getElementById(`edit-alt-crit-${idx}`)?.checked),
                             ward1: document.getElementById(`edit-alt-w1-${idx}`)?.value || '',
                             ward2: document.getElementById(`edit-alt-w2-${idx}`)?.value || '',
                             ward3: document.getElementById(`edit-alt-w3-${idx}`)?.value || '',
@@ -2895,6 +3080,22 @@
                                 ? Array.from(document.querySelectorAll(`.alt-transf-unit-sel-${idx}`)).map(el => el.value).filter(Boolean)
                                 : []
                         };
+                    }
+                    if (HAS_EXT_ATTACK_COLS) {
+                        baseObj.crit_power = parseInt(document.getElementById(`edit-atk-${idx}-cpwr`)?.value, 10) || 0;
+                        baseObj.crit_dam = parseInt(document.getElementById(`edit-atk-${idx}-cdam`)?.value, 10) || 0;
+                        const drVal = document.getElementById(`edit-atk-${idx}-drat`)?.value;
+                        baseObj.dam_ratio = (drVal !== undefined && drVal !== '') ? (parseInt(drVal, 10) || 0) : 100;
+                        baseObj.dr_repeat = Boolean(document.getElementById(`edit-atk-${idx}-drep`)?.checked);
+                        baseObj.dam_split = Boolean(document.getElementById(`edit-atk-${idx}-dspl`)?.checked);
+                        if (baseObj.alt_attack_data) {
+                            baseObj.alt_attack_data.crit_power = parseInt(document.getElementById(`edit-alt-${idx}-cpwr`)?.value, 10) || 0;
+                            baseObj.alt_attack_data.crit_dam = parseInt(document.getElementById(`edit-alt-${idx}-cdam`)?.value, 10) || 0;
+                            const altDrVal = document.getElementById(`edit-alt-${idx}-drat`)?.value;
+                            baseObj.alt_attack_data.dam_ratio = (altDrVal !== undefined && altDrVal !== '') ? (parseInt(altDrVal, 10) || 0) : 100;
+                            baseObj.alt_attack_data.dr_repeat = Boolean(document.getElementById(`edit-alt-${idx}-drep`)?.checked);
+                            baseObj.alt_attack_data.dam_split = Boolean(document.getElementById(`edit-alt-${idx}-dspl`)?.checked);
+                        }
                     }
                     baseObj.ward1 = document.getElementById(`edit-atk-w1-${idx}`)?.value || '';
                     baseObj.ward2 = document.getElementById(`edit-atk-w2-${idx}`)?.value || '';
@@ -2982,6 +3183,8 @@
                         hp: newHp,
                         armor: newArmor,
                         immu_map: immuPayload,
+                        immu_class_map: immuClassPayload,
+                        unit_modifs: unitModifsPayload,
                         leader_stats: leaderPayload,
                         attacks: editedAttacks,
                         adv_dbf: advDbfPayload,
@@ -3075,6 +3278,8 @@
 
             const portImg = document.getElementById('det-portrait');
             const portPlaceholder = document.getElementById('det-portrait-placeholder');
+            const btnPortStudio = document.getElementById('btn-open-portrait-studio');
+            if (btnPortStudio) btnPortStudio.style.display = "none";
             if (unit.is_create_template) {
                 portImg.style.display = "none";
                 portPlaceholder.style.display = "flex";
@@ -3349,8 +3554,30 @@
                 }
                 updateGameDirLabel(res.game_dir, true);
                 await reloadCatalogData();
-                const iconsResp = await fetch('/api/capital_icons?t=' + Date.now());
+                const [iconsResp, reachesResp, immuResp, umodResp, extAtkResp] = await Promise.all([
+                    fetch('/api/capital_icons?t=' + Date.now()),
+                    fetch('/api/reaches?t=' + Date.now()),
+                    fetch('/api/immunities?t=' + Date.now()),
+                    fetch('/api/unit_modifs?t=' + Date.now()),
+                    fetch('/api/ext_attack_cols?t=' + Date.now())
+                ]);
                 capitalIcons = await iconsResp.json();
+                const reachesData = await reachesResp.json();
+                const immuData = await immuResp.json();
+                const umodData = await umodResp.json();
+                const extAtkData = await extAtkResp.json();
+                isExtendedReaches = Boolean(reachesData && reachesData.is_extended);
+                if (reachesData && Array.isArray(reachesData.options) && reachesData.options.length > 0) {
+                    EDIT_REACHES = reachesData.options;
+                }
+                if (immuData && Array.isArray(immuData.sources) && immuData.sources.length > 0) {
+                    EDIT_SOURCES = immuData.sources;
+                }
+                HAS_GIMMUC = Boolean(immuData && immuData.has_gimmuc);
+                EDIT_IMMU_CLASSES = (immuData && Array.isArray(immuData.classes)) ? immuData.classes : [];
+                HAS_GUMODIF = Boolean(umodData && umodData.has_gumodif);
+                EDIT_UNIT_MODIFS = (umodData && Array.isArray(umodData.options)) ? umodData.options : [];
+                HAS_EXT_ATTACK_COLS = Boolean(extAtkData && extAtkData.has_ext_attack_cols);
                 applyFilters();
             } catch (e) {
                 await uiAlert("Ошибка при смене папки игры: " + e);
@@ -3645,21 +3872,140 @@
             }
         }
 
+        let latestUpdateInfo = null;
+
+        async function checkUpdatesSilently() {
+            try {
+                const resp = await fetch('/api/check_updates?t=' + Date.now());
+                const data = await resp.json();
+                latestUpdateInfo = data;
+                const badge = document.getElementById('upd-badge-ver');
+                const btn = document.getElementById('btn-check-updates');
+                if (badge && data.current_version) {
+                    badge.innerText = 'v' + data.current_version;
+                }
+                if (data.ok && data.has_update && btn && badge) {
+                    btn.style.borderColor = '#2ecc71';
+                    badge.style.color = '#2ecc71';
+                    badge.style.fontWeight = 'bold';
+                    badge.innerText = '✨ v' + data.latest_version;
+                }
+            } catch (e) {}
+        }
+
+        function closeUpdateModal() {
+            const m = document.getElementById('update-manager-modal');
+            if (m) m.style.display = 'none';
+        }
+
+        async function openUpdateModal() {
+            const modal = document.getElementById('update-manager-modal');
+            const stBox = document.getElementById('upd-status-box');
+            const clBox = document.getElementById('upd-changelog-box');
+            const actRow = document.getElementById('upd-actions-row');
+            stBox.innerHTML = '<span style="color:#aaa;">⏳ Запрос к GitHub Releases...</span>';
+            clBox.style.display = 'none';
+            actRow.innerHTML = '';
+            modal.style.display = 'flex';
+
+            await checkUpdatesSilently();
+            const d = latestUpdateInfo || {};
+            if (!d.ok) {
+                stBox.innerHTML = `<span style="color:#f39c12;">⚠ ${d.message || 'Не удалось проверить обновления.'}</span>`;
+                actRow.innerHTML = `<button class="btn-back" style="margin-top:0; flex:1; text-align:center;" onclick="openUpdateModal()">↻ Повторить</button>`;
+                return;
+            }
+
+            if (d.has_update) {
+                stBox.innerHTML = `
+                    <div style="color:#2ecc71; font-weight:bold; font-size:1.05em;">✨ Доступна новая версия: v${d.latest_version} <span style="color:#888; font-weight:normal; font-size:0.86em;">(текущая: v${d.current_version})</span></div>
+                    <div style="color:#f1c40f; margin-top:4px; font-weight:600;">${d.release_name}</div>
+                `;
+                clBox.innerText = d.changelog || '';
+                clBox.style.display = 'block';
+                actRow.innerHTML = `
+                    <button class="btn-back" style="margin-top:0; flex:1.5; border-color:#2ecc71; color:#2ecc71; background:rgba(46,204,113,0.16); font-weight:bold; text-align:center;" onclick="installGithubUpdate()">⬇ Скачать и установить</button>
+                    <a href="${d.html_url}" target="_blank" class="btn-back" style="margin-top:0; flex:1; text-align:center; text-decoration:none;">🌐 Открыть GitHub</a>
+                `;
+            } else {
+                stBox.innerHTML = `
+                    <div style="color:#2ecc71; font-weight:bold;">✅ У вас установлена актуальная версия (v${d.current_version}).</div>
+                    <div style="color:#888; font-size:0.86em; margin-top:4px;">Репозиторий: ${d.repo || ''}</div>
+                `;
+                if (d.changelog) {
+                    clBox.innerText = `Последний релиз (${d.release_name}):\n\n${d.changelog}`;
+                    clBox.style.display = 'block';
+                }
+                actRow.innerHTML = `
+                    <button class="btn-back" style="margin-top:0; flex:1; text-align:center;" onclick="openUpdateModal()">↻ Проверить снова</button>
+                    <a href="${d.html_url}" target="_blank" class="btn-back" style="margin-top:0; flex:1; text-align:center; text-decoration:none;">🌐 Релизы на GitHub</a>
+                `;
+            }
+        }
+
+        async function installGithubUpdate() {
+            if (!latestUpdateInfo || !latestUpdateInfo.download_url) return;
+            closeUpdateModal();
+            showBusyOverlay('Скачивание и установка обновления с GitHub...');
+            try {
+                const resp = await fetch('/api/apply_update', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        download_url: latestUpdateInfo.download_url,
+                        asset_name: latestUpdateInfo.asset_name || ''
+                    })
+                });
+                const res = await resp.json();
+                if (!res.ok) {
+                    hideBusyOverlay();
+                    await uiAlert('Ошибка обновления: ' + res.message);
+                    return;
+                }
+                document.getElementById('busy-title').innerText = '✅ Обновление установлено! Перезапуск программы...';
+                setTimeout(() => { window.location.reload(); }, 2500);
+            } catch (e) {
+                document.getElementById('busy-title').innerText = '✅ Перезапуск обновлённой версии...';
+                setTimeout(() => { window.location.reload(); }, 2500);
+            }
+        }
+
         async function initApp() {
             showBusyOverlay("Загрузка каталога юнитов и ресурсов...");
             try {
-                const [unitsResp, iconsResp, atksResp, dirResp] = await Promise.all([
+                const [unitsResp, iconsResp, atksResp, dirResp, reachesResp, immuResp, umodResp, extAtkResp] = await Promise.all([
                     fetch('/api/units'),
                     fetch('/api/capital_icons'),
                     fetch('/api/attacks'),
-                    fetch('/api/game_dir')
+                    fetch('/api/game_dir'),
+                    fetch('/api/reaches'),
+                    fetch('/api/immunities'),
+                    fetch('/api/unit_modifs'),
+                    fetch('/api/ext_attack_cols')
                 ]);
                 allUnits = await unitsResp.json();
                 capitalIcons = await iconsResp.json();
                 allAttacks = await atksResp.json();
                 const dirData = await dirResp.json();
+                const reachesData = await reachesResp.json();
+                const immuData = await immuResp.json();
+                const umodData = await umodResp.json();
+                const extAtkData = await extAtkResp.json();
+                isExtendedReaches = Boolean(reachesData && reachesData.is_extended);
+                if (reachesData && Array.isArray(reachesData.options) && reachesData.options.length > 0) {
+                    EDIT_REACHES = reachesData.options;
+                }
+                if (immuData && Array.isArray(immuData.sources) && immuData.sources.length > 0) {
+                    EDIT_SOURCES = immuData.sources;
+                }
+                HAS_GIMMUC = Boolean(immuData && immuData.has_gimmuc);
+                EDIT_IMMU_CLASSES = (immuData && Array.isArray(immuData.classes)) ? immuData.classes : [];
+                HAS_GUMODIF = Boolean(umodData && umodData.has_gumodif);
+                EDIT_UNIT_MODIFS = (umodData && Array.isArray(umodData.options)) ? umodData.options : [];
+                HAS_EXT_ATTACK_COLS = Boolean(extAtkData && extAtkData.has_ext_attack_cols);
                 updateGameDirLabel(dirData.game_dir, dirData.valid);
                 applyFilters();
+                checkUpdatesSilently();
                 setInterval(() => { fetch('/api/progress').catch(() => {}); }, 3000);
             } catch (err) {
                 console.error("Ошибка загрузки данных с сервера:", err);
@@ -3856,6 +4202,18 @@
     </div>
 </div>
 
+<div class="save-choice-overlay" id="update-manager-modal" style="z-index: 270;" onclick="if(event.target===this) closeUpdateModal()">
+    <div class="save-choice-box" style="width: 560px; max-height: 84vh;">
+        <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #2c2c38; padding-bottom:10px;">
+            <span style="color:#f1c40f; font-weight:bold; font-size:1.15em;">🔄 Обновления D2UnitForge (GitHub)</span>
+            <button class="btn-back" style="margin-top:0; padding:4px 10px;" onclick="closeUpdateModal()">✕</button>
+        </div>
+        <div id="upd-status-box" style="color:#ddd; font-size:0.94em; line-height:1.45;">Проверка обновлений...</div>
+        <div id="upd-changelog-box" style="display:none; background:#14141a; border:1px solid #2e2e3a; border-radius:8px; padding:10px 12px; max-height:38vh; overflow-y:auto; font-size:0.86em; color:#ccc; white-space:pre-wrap; line-height:1.45;"></div>
+        <div id="upd-actions-row" style="display:flex; gap:10px; margin-top:4px;"></div>
+    </div>
+</div>
+
 <div class="save-choice-overlay" id="custom-dialog-modal" style="z-index: 10500;">
     <div class="save-choice-box" id="custom-dialog-box" style="width: 470px; border-color: #f1c40f;">
         <div id="custom-dialog-title" style="color:#f1c40f; font-weight:bold; font-size:1.15em; text-align:center; border-bottom:1px solid #2c2c38; padding-bottom:8px;">
@@ -3866,5 +4224,6 @@
     </div>
 </div>
 
+<script src="/portrait_studio.js"></script>
 </body>
 </html>

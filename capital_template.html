@@ -416,6 +416,7 @@
   let activeEditBuilding = null;
   let activeTargetUid = "";
   let activeTargetLevel = 1;
+  let activeTargetIsSmall = true;
   let pendingSoldier = null;
   let pickerAllRaces = false;
 
@@ -489,22 +490,37 @@
     else { iconEl.style.display = 'none'; }
 
     const evoRow = document.getElementById('evo-row');
-    if (b.evo && b.evo.to_face) {
-      const fLvl = b.evo.from_level || 1;
-      const tLvl = b.evo.to_level || 1;
-      if (b.evo.from_face) {
-        evoRow.innerHTML = `
-          <div class="unit-box editable" title="Заменить базового юнита (${b.evo.from_name}, Ур. ${fLvl})" onclick="openSoldierPicker('${b.evo.prev_uid || ''}', '${b.evo.from_name.replace(/'/g, "\\'")}', ${fLvl})"><div class="unit-port-wrap"><img src="${b.evo.from_face}" alt=""></div><span>${b.evo.from_name} (Ур. ${fLvl})</span></div>
-          <div class="evo-arrow">➔</div>
-          <div class="unit-box editable" title="Заменить юнита (${b.evo.to_name}, Ур. ${tLvl})" onclick="openSoldierPicker('${b.evo.to_uid || ''}', '${b.evo.to_name.replace(/'/g, "\\'")}', ${tLvl})"><div class="unit-port-wrap"><img src="${b.evo.to_face}" alt=""></div><span style="color:#f1c40f;">${b.evo.to_name} (Ур. ${tLvl})</span></div>
+    const evosList = (Array.isArray(b.evos) && b.evos.length > 0) ? b.evos : (b.evo ? [b.evo] : []);
+    const validEvos = evosList.filter(e => e && e.to_face);
+
+    if (validEvos.length > 0) {
+      evoRow.style.flexDirection = 'column';
+      evoRow.style.gap = '12px';
+      evoRow.innerHTML = validEvos.map((ev, idx) => {
+        const fLvl = ev.from_level || 1;
+        const tLvl = ev.to_level || 1;
+        const isSmallArg = (ev.is_small !== undefined) ? Boolean(ev.is_small) : true;
+        const badgeHtml = idx > 0
+          ? `<div style="width:100%; text-align:center; font-size:0.75em; color:#3498db; text-transform:uppercase; letter-spacing:0.6px; border-top:1px dashed #2d2d3a; padding-top:8px;">Дополнительная ветка #${idx + 1}</div>`
+          : '';
+        if (ev.from_face) {
+          return `${badgeHtml}
+            <div style="display:flex; justify-content:center; align-items:center; gap:22px;">
+              <div class="unit-box editable" title="Заменить базового юнита (${ev.from_name}, Ур. ${fLvl})" onclick="openSoldierPicker('${ev.prev_uid || ''}', '${ev.from_name.replace(/'/g, "\\'")}', ${fLvl}, ${isSmallArg})"><div class="unit-port-wrap"><img src="${ev.from_face}" alt=""></div><span>${ev.from_name} (Ур. ${fLvl})</span></div>
+              <div class="evo-arrow">➔</div>
+              <div class="unit-box editable" title="Заменить юнита (${ev.to_name}, Ур. ${tLvl})" onclick="openSoldierPicker('${ev.to_uid || ''}', '${ev.to_name.replace(/'/g, "\\'")}', ${tLvl}, ${isSmallArg})"><div class="unit-port-wrap"><img src="${ev.to_face}" alt=""></div><span style="color:#f1c40f;">${ev.to_name} (Ур. ${tLvl})</span></div>
+            </div>
+          `;
+        }
+        return `${badgeHtml}
+          <div style="display:flex; justify-content:center; align-items:center; gap:22px;">
+            <div class="unit-box editable" title="Заменить юнита (${ev.to_name}, Ур. ${tLvl})" onclick="openSoldierPicker('${ev.to_uid || ''}', '${ev.to_name.replace(/'/g, "\\'")}', ${tLvl}, ${isSmallArg})"><div class="unit-port-wrap"><img src="${ev.to_face}" alt=""></div><span style="color:#f1c40f;">Найм: ${ev.to_name} (Ур. ${tLvl})</span></div>
+          </div>
         `;
-      } else {
-        evoRow.innerHTML = `
-          <div class="unit-box editable" title="Заменить юнита (${b.evo.to_name}, Ур. ${tLvl})" onclick="openSoldierPicker('${b.evo.to_uid || ''}', '${b.evo.to_name.replace(/'/g, "\\'")}', ${tLvl})"><div class="unit-port-wrap"><img src="${b.evo.to_face}" alt=""></div><span style="color:#f1c40f;">Найм: ${b.evo.to_name} (Ур. ${tLvl})</span></div>
-        `;
-      }
+      }).join('');
       evoRow.style.display = 'flex';
     } else if (b.cat === 3) {
+      evoRow.style.flexDirection = 'row';
       evoRow.innerHTML = `<button onclick="openSoldierPicker('', '${b.title.replace(/'/g, "\\'")}')" style="border-color:#f1c40f; color:#f1c40f;">+ Назначить солдата в это здание</button>`;
       evoRow.style.display = 'flex';
     } else {
@@ -513,14 +529,16 @@
     document.getElementById('info-modal').style.display = 'flex';
   }
 
-  function openSoldierPicker(targetUid = "", labelName = "", targetLevel = 1) {
+  function openSoldierPicker(targetUid = "", labelName = "", targetLevel = 1, targetIsSmall = null) {
     if (!activeEditBuilding) return;
     activeTargetUid = targetUid || "";
     activeTargetLevel = targetLevel || 1;
+    const fallbackSmall = (activeEditBuilding.evo && activeEditBuilding.evo.is_small !== undefined) ? activeEditBuilding.evo.is_small : true;
+    activeTargetIsSmall = (targetIsSmall !== null && targetIsSmall !== undefined) ? Boolean(targetIsSmall) : Boolean(fallbackSmall);
     pickerAllRaces = false;
     document.getElementById('btn-picker-scope').innerText = "Только текущая раса";
     document.getElementById('picker-search').value = "";
-    const reqSmall = (activeEditBuilding.evo && activeEditBuilding.evo.is_small !== undefined) ? activeEditBuilding.evo.is_small : true;
+    const reqSmall = activeTargetIsSmall;
     const sizeText = reqSmall ? "1 клетка" : "2 клетки";
     document.getElementById('picker-title').innerText = `Замена: ${labelName || activeEditBuilding.title} [Ур. ${activeTargetLevel}, ${sizeText}]`;
     renderSoldierGrid();
@@ -569,18 +587,17 @@
     const query = document.getElementById('picker-search').value.trim().toLowerCase();
     const byRace = DATA._soldiers || {};
     const raceId = CAP_TO_RACE_ID[currentRace] || "G000RR0000";
-    const reqSmall = (activeEditBuilding && activeEditBuilding.evo && activeEditBuilding.evo.is_small !== undefined)
-      ? activeEditBuilding.evo.is_small
-      : true;
+    const reqSmall = Boolean(activeTargetIsSmall);
 
     const usedSoldierUids = new Set();
     Object.values(DATA).forEach(rObj => {
       if (!rObj || !Array.isArray(rObj.buildings)) return;
       rObj.buildings.forEach(bld => {
-        if (bld.evo) {
-          if (bld.evo.to_uid) usedSoldierUids.add(bld.evo.to_uid.toUpperCase());
-          if (bld.evo.prev_uid) usedSoldierUids.add(bld.evo.prev_uid.toUpperCase());
-        }
+        const listEv = (Array.isArray(bld.evos) && bld.evos.length > 0) ? bld.evos : (bld.evo ? [bld.evo] : []);
+        listEv.forEach(ev => {
+          if (ev && ev.to_uid) usedSoldierUids.add(ev.to_uid.toUpperCase());
+          if (ev && ev.prev_uid) usedSoldierUids.add(ev.prev_uid.toUpperCase());
+        });
       });
     });
     if (activeTargetUid) usedSoldierUids.add(activeTargetUid.toUpperCase());
@@ -675,6 +692,10 @@
       img.style.left = item.x + 'px';
       img.style.top = item.y + 'px';
       img.style.zIndex = item.z;
+      if (item.is_overlay) {
+        img.style.mixBlendMode = 'screen';
+        img.style.pointerEvents = 'none';
+      }
       if (!item.bid) {
         img.style.pointerEvents = 'none';
       } else {

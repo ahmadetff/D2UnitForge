@@ -29,24 +29,27 @@ def remove_magenta(img, is_effect=False):
 
 
 def fix_capital_layer_transparency(img, is_overlay=False):
-    """Убирает мадженту, а для погодных/световых оверлеев с чёрным фоном делает чёрный прозрачным."""
+    """Убирает мадженту, а для погодных/световых оверлеев с чёрным фоном применяет аддитивную прозрачность."""
     img = remove_magenta(img)
     if not is_overlay:
         return img
     datas = list(img.getdata())
     if not datas:
         return img
-    # Проверяем, не является ли слой эффектом на чёрном фоне (снег, искры, свет)
-    black_px = sum(1 for (r, g, b, a) in datas if a > 0 and r < 12 and g < 12 and b < 12)
+    black_px = sum(1 for (r, g, b, a) in datas if a > 0 and r < 20 and g < 20 and b < 20)
     visible_px = sum(1 for (_, _, _, a) in datas if a > 0)
-    if visible_px > 0 and (black_px / visible_px) > 0.55:
+    if visible_px > 0 and (black_px / visible_px) > 0.35:
         new_data = []
         for (r, g, b, a) in datas:
             if a == 0:
                 new_data.append((0, 0, 0, 0))
             else:
                 lum = max(r, g, b)
-                new_data.append((r, g, b, lum if lum < 25 else a))
+                if lum < 18:
+                    new_data.append((0, 0, 0, 0))
+                else:
+                    alpha = min(255, int((lum - 18) * (255.0 / 237.0)))
+                    new_data.append((r, g, b, alpha))
         img.putdata(new_data)
     return img
 
@@ -839,24 +842,28 @@ def parse_capital_ff(filepath):
     decoded_atlases = {}
     rendered_cache = {}
 
-    def get_atlas(uid):
+    def is_overlay_sprite(spr_name: str) -> bool:
+        up = spr_name.upper()
+        return up in ("BG_EMPRAIN", "BG_LEGIONASH", "BG_DWSNOW", "BG_ELVESFALL", "EMP_ANIME2", "DW_ANIME", "HE_ANIME", "UN_ANIME")
+
+    def get_atlas(uid, is_ov=False):
         if uid not in decoded_atlases:
             decoded_atlases[uid] = remove_magenta(Image.open(io.BytesIO(raw_images[uid])))
         return decoded_atlases[uid]
 
-    def extract_single_frame(frame_name):
+    def extract_single_frame(frame_name, is_ov=False):
         meta = frame_meta.get(frame_name)
         if not meta:
             uid = name_to_uid.get(frame_name + ".PNG")
             if uid and uid in raw_images:
-                return get_atlas(uid)
+                return get_atlas(uid, is_ov=is_ov)
             return None
         png_uid, img_off = meta
         ptr = img_off + 1035
         if ptr + 4 > len(img_opt): return None
         f_cnt, = struct.unpack_from('<I', img_opt, ptr)
         ptr += 4
-        atlas = get_atlas(png_uid)
+        atlas = get_atlas(png_uid, is_ov=is_ov)
         first_canvas = None
         for _ in range(f_cnt):
             fe = img_opt.find(b'\x00', ptr)
@@ -876,7 +883,7 @@ def parse_capital_ff(filepath):
         return first_canvas
 
     def get_frame_bbox_offset(frame_name):
-        """Быстро вычисляет ox, oy (верхний левый угол непрозрачных пикселей) без кодирования PNG."""
+        """Вычисляет ox, oy (верхний левый угол непрозрачных пикселей), учитывая полноэкранные слои 640x600."""
         meta = frame_meta.get(frame_name)
         if not meta:
             return 0, 0
@@ -896,12 +903,20 @@ def parse_capital_ff(filepath):
             ptr += 12
             if fn == frame_name or not found:
                 cur_min_x, cur_min_y = 99999, 99999
+                full_canvas_piece = None
                 for _ in range(pcnt):
                     dx, dy, sx, sy, w, h = struct.unpack_from('<6I', img_opt, ptr)
                     ptr += 24
                     if w > 0 and h > 0:
+                        if pcnt == 1 and dx == 0 and dy == 0 and w >= cw and h >= ch:
+                            full_canvas_piece = (sx, sy, sx + w, sy + h)
                         cur_min_x = min(cur_min_x, dx)
                         cur_min_y = min(cur_min_y, dy)
+                if full_canvas_piece is not None and png_uid in raw_images:
+                    atlas = get_atlas(png_uid)
+                    bb = atlas.crop(full_canvas_piece).getbbox()
+                    if bb:
+                        cur_min_x, cur_min_y = bb[0], bb[1]
                 if cur_min_x < 99999:
                     min_x, min_y = cur_min_x, cur_min_y
                     found = True
@@ -914,6 +929,7 @@ def parse_capital_ff(filepath):
     def render_one_sprite(spr_key):
         if spr_key in rendered_cache:
             return rendered_cache[spr_key]
+        ov_flag = is_overlay_sprite(spr_key)
 
         # 1. Анимация из -ANIMS.OPT (полный холст, ox=0, oy=0)
         if spr_key in anim_offsets:
@@ -929,7 +945,7 @@ def parse_capital_ff(filepath):
                             break
                         fn = anims_data[ap:fe].decode('ascii', errors='ignore').upper()
                         ap = fe + 1
-                        im = extract_single_frame(fn)
+                        im = extract_single_frame(fn, is_ov=ov_flag)
                         if im:
                             frames.append(im)
                     if len(frames) == 1:
@@ -943,6 +959,13 @@ def parse_capital_ff(filepath):
                         rendered_cache[spr_key] = res
                         return res
                     elif len(frames) > 1:
+                        boxes = [f.getbbox() for f in frames if f.getbbox()]
+                        if boxes:
+                            bx1 = min(b[0] for b in boxes)
+                            by1 = min(b[1] for b in boxes)
+                            bx2 = max(b[2] for b in boxes)
+                            by2 = max(b[3] for b in boxes)
+                            frames = [f.crop((bx1, by1, bx2, by2)) for f in frames]
                         max_w = max(f.width for f in frames)
                         max_h = max(f.height for f in frames)
                         out = io.BytesIO()
@@ -961,7 +984,7 @@ def parse_capital_ff(filepath):
                         return res
 
         # 2. Одиночный кадр или прямой PNG (обрезаем по bbox, т.к. ox/oy уже посчитаны)
-        im = extract_single_frame(spr_key)
+        im = extract_single_frame(spr_key, is_ov=ov_flag)
         if im:
             bbox = im.getbbox()
             if bbox:
@@ -978,23 +1001,38 @@ def parse_capital_ff(filepath):
         ox, oy = 0, 0
         if off + 4 <= len(anims_data):
             fcnt, = struct.unpack_from('<I', anims_data, off)
-            if fcnt == 1:
-                fe = anims_data.find(b'\x00', off + 4)
-                if fe != -1:
-                    fn = anims_data[off + 4:fe].decode('ascii', errors='ignore').upper()
-                    ox, oy = get_frame_bbox_offset(fn)
-        sprites_meta[k] = {"ox": ox, "oy": oy, "src": ""}
+            if 0 < fcnt <= 200:
+                ap = off + 4
+                xs, ys = [], []
+                for _ in range(fcnt):
+                    fe = anims_data.find(b'\x00', ap)
+                    if fe == -1:
+                        break
+                    fn = anims_data[ap:fe].decode('ascii', errors='ignore').upper()
+                    ap = fe + 1
+                    if fn in frame_meta:
+                        fx, fy = get_frame_bbox_offset(fn)
+                        xs.append(fx)
+                        ys.append(fy)
+                if xs and ys:
+                    ox, oy = min(xs), min(ys)
+        sprites_meta[k] = {"ox": ox, "oy": oy, "is_overlay": is_overlay_sprite(k), "src": ""}
 
     for k in frame_meta:
         if k not in sprites_meta:
             ox, oy = get_frame_bbox_offset(k)
-            sprites_meta[k] = {"ox": ox, "oy": oy, "src": ""}
+            sprites_meta[k] = {"ox": ox, "oy": oy, "is_overlay": is_overlay_sprite(k), "src": ""}
 
     for name, uid in name_to_uid.items():
         if name.endswith(".PNG") and uid in raw_images:
             k = name[:-4]
             if k not in sprites_meta:
-                sprites_meta[k] = {"ox": 0, "oy": 0, "src": ""}
+                try:
+                    im_sz = Image.open(io.BytesIO(raw_images[uid]))
+                    cw, ch = im_sz.size
+                except Exception:
+                    cw, ch = 640, 600
+                sprites_meta[k] = {"ox": 0, "oy": 0, "cw": cw, "ch": ch, "is_overlay": is_overlay_sprite(k), "src": ""}
 
     return sprites_meta
 
@@ -1033,7 +1071,7 @@ def parse_capitals_data(lazy_media=False):
     units_info = {}
     soldiers_by_race = {}
     leaders_pool = []
-    bld_to_evo = {}
+    bld_to_evos = {}
     for u in gunits:
         uid = str(u.get('UNIT_ID', '')).strip().upper()
         if not uid:
@@ -1075,10 +1113,14 @@ def parse_capitals_data(lazy_media=False):
         upg_b = str(u.get('UPGRADE_B', '')).strip().upper()
         enr_b = str(u.get('ENROLL_B', '')).strip().upper()
 
-        if upg_b and upg_b != "G000000000" and upg_b not in bld_to_evo:
+        if upg_b and upg_b != "G000000000":
+            # Игнорируем технические дублёры нейтралов без PREV_ID (например G000UU8115), если уже есть основная ветка
+            if prev_id == "G000000000" and upg_b in bld_to_evos:
+                continue
             prev_u = units_info.get(prev_id, {})
             curr_u = units_info.get(uid, {})
-            bld_to_evo[upg_b] = {
+            bld_to_evos.setdefault(upg_b, []).append({
+                "type": "upgrade",
                 "prev_uid": prev_id if prev_id != "G000000000" else "",
                 "to_uid": uid,
                 "from_name": prev_u.get("name", ""),
@@ -1088,10 +1130,11 @@ def parse_capitals_data(lazy_media=False):
                 "to_face": curr_u.get("face", ""),
                 "to_level": curr_u.get("level", 1),
                 "is_small": curr_u.get("is_small", True),
-            }
-        if enr_b and enr_b != "G000000000" and enr_b not in bld_to_evo:
+            })
+        if enr_b and enr_b != "G000000000":
             curr_u = units_info.get(uid, {})
-            bld_to_evo[enr_b] = {
+            bld_to_evos.setdefault(enr_b, []).append({
+                "type": "enroll",
                 "prev_uid": "",
                 "to_uid": uid,
                 "from_name": "",
@@ -1101,7 +1144,7 @@ def parse_capitals_data(lazy_media=False):
                 "to_face": curr_u.get("face", ""),
                 "to_level": curr_u.get("level", 1),
                 "is_small": curr_u.get("is_small", True),
-            }
+            })
 
     build_meta = {}
     for b in gbuild:
@@ -1124,7 +1167,8 @@ def parse_capitals_data(lazy_media=False):
             "branch": b.get('BRANCH'),
             "gold": gold,
             "icon": (f"/api/bld_icon/{bid}" if (lazy_media and bid in bld_icons) else bld_icons.get(bid, "")),
-            "evo": bld_to_evo.get(bid),
+            "evo": (bld_to_evos[bid][0] if bid in bld_to_evos else None),
+            "evos": bld_to_evos.get(bid, []),
             "conflicts": []
         }
 
@@ -1151,13 +1195,24 @@ def parse_capitals_data(lazy_media=False):
             if spr_name in sprites and not spr_name.endswith("_PLAN"):
                 sp_info = sprites[spr_name]
                 meta = build_meta.get(bid, {})
+                pos_x = x + sp_info["ox"]
+                pos_y = y + sp_info["oy"]
+                cw, ch = sp_info.get("cw", 640), sp_info.get("ch", 600)
+                if bid and pos_x == 0 and pos_y == 0 and (cw < 600 or ch < 550) and len(parts) > 10:
+                    try:
+                        hx, hy = int(parts.strip()), int(parts.strip())
+                        if hx >= 0 and hy >= 0:
+                            pos_x, pos_y = hx, hy
+                    except ValueError:
+                        pass
                 capitals[curr_race]["layers"].append({
                     "z": z_idx,
                     "bid": bid,
                     "title": meta.get("title", spr_name),
                     "sprite": spr_name,
-                    "x": x + sp_info["ox"],
-                    "y": y + sp_info["oy"],
+                    "x": pos_x,
+                    "y": pos_y,
+                    "is_overlay": (not bid) and bool(sp_info.get("is_overlay")),
                     "src": (f"/api/capital_sprite/{spr_name}" if lazy_media else sp_info["src"])
                 })
                 if bid and meta:
