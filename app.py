@@ -486,6 +486,7 @@ def build_units_metadata():
             "TRAIN_GOLD": _parse_gold_cost(unit.get("TRAINING_C")),
             "DYN_UPG1": upg1_id or "G000000000",
             "DYN_UPG2": upg2_id or "G000000000",
+            "DYN_UPG_LV": int(unit.get("DYN_UPG_LV") or 10),
             "CDA1": _parse_cda_dict(u1),
             "CDA2": _parse_cda_dict(u2),
             "LEADER_CAT": "None" if unit.get("LEADER_CAT") is None else str(unit.get("LEADER_CAT")),
@@ -2217,6 +2218,8 @@ def save_edited_unit(payload):
                 ow_fields["ALT_ATTACK"] = alt_v_ow if (alt_v_ow and alt_v_ow != "g000000000") else "g000000000"
 
             dbf.write(src_a, **ow_fields)
+            att_cols_up = {f.upper() for f in t_att.field_names}
+            custom_attack_params.apply_ext_attack_fields_to_record(src_a, a_edit, att_cols_up)
             final_att_ids[idx] = orig_aid
 
             if cur_c_ow in (17, 21, 22) and "transf_units" in a_edit:
@@ -2604,6 +2607,8 @@ def save_edited_unit(payload):
             for int_col in ("UNIT_CAT", "BRANCH", "SUBRACE", "DEATH_ANIM", "REGEN", "XP_KILLED"):
                 if int_col in adv_dbf and adv_dbf[int_col] is not None and int_col in gunits_cols:
                     extra_ow_fields[int_col] = int(adv_dbf[int_col])
+            if "DYN_UPG_LV" in adv_dbf and adv_dbf["DYN_UPG_LV"] is not None and "DYN_UPG_LV" in gunits_cols:
+                extra_ow_fields["DYN_UPG_LV"] = max(2, min(98, int(adv_dbf["DYN_UPG_LV"])))
             for bool_col in ("SIZE_SMALL", "ATCK_TWICE", "WATER_ONLY"):
                 if bool_col in adv_dbf and adv_dbf[bool_col] is not None and bool_col in gunits_cols:
                     extra_ow_fields[bool_col] = bool(adv_dbf[bool_col])
@@ -2683,6 +2688,8 @@ def save_edited_unit(payload):
             for int_col in ("UNIT_CAT", "BRANCH", "SUBRACE", "DEATH_ANIM", "REGEN", "XP_KILLED"):
                 if int_col in adv_dbf and adv_dbf[int_col] is not None and int_col in unit_data:
                     extra_unit_fields[int_col] = int(adv_dbf[int_col])
+            if "DYN_UPG_LV" in adv_dbf and adv_dbf["DYN_UPG_LV"] is not None and "DYN_UPG_LV" in unit_data:
+                extra_unit_fields["DYN_UPG_LV"] = max(2, min(98, int(adv_dbf["DYN_UPG_LV"])))
             for bool_col in ("SIZE_SMALL", "ATCK_TWICE", "WATER_ONLY"):
                 if bool_col in adv_dbf and adv_dbf[bool_col] is not None and bool_col in unit_data:
                     extra_unit_fields[bool_col] = bool(adv_dbf[bool_col])

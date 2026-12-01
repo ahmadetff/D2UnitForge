@@ -9,7 +9,7 @@ import subprocess
 import urllib.request
 import urllib.error
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 GITHUB_REPO = "ahmadetff/D2UnitForge"  # Укажите ваш логин/репозиторий на GitHub
 
 PROTECTED_NAMES = {
@@ -67,7 +67,7 @@ def check_for_updates() -> dict:
     changelog = str(data.get("body") or "Описание изменений не указано.").strip()
     html_url = str(data.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases").strip()
 
-    is_frozen = getattr(sys, "frozen", False)
+    is_frozen = _is_compiled_app()
     assets = data.get("assets") or []
     download_url = ""
     asset_name = ""
@@ -106,15 +106,31 @@ def check_for_updates() -> dict:
     }
 
 
+def _is_compiled_app() -> bool:
+    return bool(getattr(sys, "frozen", False) or ("__compiled__" in globals()))
+
+
+def _get_real_exe_path() -> str:
+    nuitka_bin = os.environ.get("NUITKA_ONEFILE_BINARY")
+    if nuitka_bin and os.path.exists(nuitka_bin):
+        return os.path.abspath(nuitka_bin)
+    if sys.argv and sys.argv[0].lower().endswith(".exe") and os.path.exists(sys.argv[0]):
+        return os.path.abspath(sys.argv[0])
+    return os.path.abspath(sys.executable)
+
+
 def download_and_apply_update(download_url: str, asset_name: str = "") -> tuple[bool, str]:
     """Скачивает обновление с GitHub, распаковывает и запускает перезапуск программы."""
     if not download_url:
         return False, "Не найдена ссылка для скачивания релиза."
 
-    base_dir = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+    is_compiled = _is_compiled_app()
+    real_exe = _get_real_exe_path()
+    base_dir = os.path.dirname(real_exe if is_compiled else os.path.abspath(__file__))
     tmp_dir = tempfile.mkdtemp(prefix="d2uf_upd_")
     dl_name = asset_name or "update_pkg.zip"
     dl_path = os.path.join(tmp_dir, dl_name)
+    cmd_exe = os.environ.get("COMSPEC") or os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
 
     try:
         print(f"Скачиваем обновление с GitHub: {dl_name}...")
@@ -122,16 +138,14 @@ def download_and_apply_update(download_url: str, asset_name: str = "") -> tuple[
         with urllib.request.urlopen(req, timeout=60) as resp, open(dl_path, "wb") as out_f:
             shutil.copyfileobj(resp, out_f)
 
-        is_frozen = getattr(sys, "frozen", False)
-        if is_frozen and dl_name.lower().endswith(".exe"):
-            target_exe = os.path.abspath(sys.executable)
+        if is_compiled and dl_name.lower().endswith(".exe"):
             bat_path = os.path.join(tmp_dir, "apply_upd.bat")
             with open(bat_path, "w", encoding="cp866") as bf:
-                bf.write("@echo off\n")
-                bf.write("timeout /t 2 /nobreak >nul\n")
-                bf.write(f'move /y "{dl_path}" "{target_exe}"\n')
-                bf.write(f'start "" "{target_exe}"\n')
-            subprocess.Popen(["cmd.exe", "/c", bat_path], creationflags=0x08000000)
+                bf.write("@echo off\r\n")
+                bf.write("timeout /t 2 /nobreak >nul\r\n")
+                bf.write(f'move /y "{dl_path}" "{real_exe}"\r\n')
+                bf.write(f'start "" "{real_exe}"\r\n')
+            subprocess.Popen([cmd_exe, "/c", bat_path], creationflags=0x08000000)
             return True, "RESTART_REQUIRED"
 
         extract_dir = os.path.join(tmp_dir, "extracted")
@@ -139,29 +153,26 @@ def download_and_apply_update(download_url: str, asset_name: str = "") -> tuple[
         with zipfile.ZipFile(dl_path, "r") as zf:
             zf.extractall(extract_dir)
 
-        # GitHub zipball оборачивает файлы в одну корневую папку owner-repo-hash
         entries = os.listdir(extract_dir)
         src_root = extract_dir
-        if len(entries) == 1 and os.path.isdir(os.path.join(extract_dir, entries.pop())):
-            single_dir = os.listdir(extract_dir).pop()
-            src_root = os.path.join(extract_dir, single_dir)
+        if len(entries) == 1 and os.path.isdir(os.path.join(extract_dir, entries[0])):
+            src_root = os.path.join(extract_dir, entries[0])
 
-        if is_frozen:
-            target_exe = os.path.abspath(sys.executable)
+        if is_compiled:
             bat_path = os.path.join(tmp_dir, "apply_upd.bat")
             with open(bat_path, "w", encoding="cp866") as bf:
-                bf.write("@echo off\n")
-                bf.write("timeout /t 2 /nobreak >nul\n")
-                bf.write(f'xcopy /e /y /i "{src_root}\\*" "{base_dir}\\"\n')
-                bf.write(f'start "" "{target_exe}"\n')
-            subprocess.Popen(["cmd.exe", "/c", bat_path], creationflags=0x08000000)
+                bf.write("@echo off\r\n")
+                bf.write("timeout /t 2 /nobreak >nul\r\n")
+                bf.write(f'xcopy /e /y /i "{src_root}\\*" "{base_dir}\\"\r\n')
+                bf.write(f'start "" "{real_exe}"\r\n')
+            subprocess.Popen([cmd_exe, "/c", bat_path], creationflags=0x08000000)
             return True, "RESTART_REQUIRED"
 
         print("Копируем обновлённые файлы в папку программы...")
         for root_walk, dirs, files in os.walk(src_root):
             rel = os.path.relpath(root_walk, src_root)
             rel_parts = [] if rel == "." else rel.split(os.sep)
-            if rel_parts and rel_parts.pop(0).lower() in PROTECTED_NAMES:
+            if rel_parts and rel_parts[0].lower() in PROTECTED_NAMES:
                 dirs[:] = []
                 continue
             dst_folder = base_dir if rel == "." else os.path.join(base_dir, rel)
@@ -173,7 +184,8 @@ def download_and_apply_update(download_url: str, asset_name: str = "") -> tuple[
 
         shutil.rmtree(tmp_dir, ignore_errors=True)
         app_py = os.path.join(base_dir, "app.py")
-        subprocess.Popen([sys.executable, app_py], cwd=base_dir)
+        py_exe = sys.executable if os.path.exists(sys.executable) else "python"
+        subprocess.Popen([py_exe, app_py], cwd=base_dir)
         return True, "RESTART_REQUIRED"
 
     except Exception as exc:

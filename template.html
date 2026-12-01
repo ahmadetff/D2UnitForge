@@ -2136,6 +2136,18 @@
             if (boostEl) a.atk_level = parseInt(boostEl.value, 10) || 1;
             const infEl = document.getElementById(`edit-atk-inf-${idx}`);
             if (infEl) a.infinite = Boolean(infEl.checked);
+            const critEl = document.getElementById(`edit-atk-crit-${idx}`);
+            if (critEl) a.crit_hit = Boolean(critEl.checked);
+            const cpwrEl = document.getElementById(`edit-atk-${idx}-cpwr`);
+            if (cpwrEl) a.crit_power = parseInt(cpwrEl.value, 10) || 0;
+            const cdamEl = document.getElementById(`edit-atk-${idx}-cdam`);
+            if (cdamEl) a.crit_dam = parseInt(cdamEl.value, 10) || 0;
+            const dratEl = document.getElementById(`edit-atk-${idx}-drat`);
+            if (dratEl && dratEl.value !== '') a.dam_ratio = parseInt(dratEl.value, 10) || 0;
+            const drepEl = document.getElementById(`edit-atk-${idx}-drep`);
+            if (drepEl) a.dr_repeat = Boolean(drepEl.checked);
+            const dsplEl = document.getElementById(`edit-atk-${idx}-dspl`);
+            if (dsplEl) a.dam_split = Boolean(dsplEl.checked);
         }
 
         function getAttackClassCleanTitle(clsNum) {
@@ -2233,6 +2245,18 @@
             if (boostEl) d.atk_level = parseInt(boostEl.value, 10) || 1;
             const infEl = document.getElementById(`edit-alt-inf-${idx}`);
             if (infEl) d.infinite = Boolean(infEl.checked);
+            const critEl = document.getElementById(`edit-alt-crit-${idx}`);
+            if (critEl) d.crit_hit = Boolean(critEl.checked);
+            const cpwrEl = document.getElementById(`edit-alt-${idx}-cpwr`);
+            if (cpwrEl) d.crit_power = parseInt(cpwrEl.value, 10) || 0;
+            const cdamEl = document.getElementById(`edit-alt-${idx}-cdam`);
+            if (cdamEl) d.crit_dam = parseInt(cdamEl.value, 10) || 0;
+            const dratEl = document.getElementById(`edit-alt-${idx}-drat`);
+            if (dratEl && dratEl.value !== '') d.dam_ratio = parseInt(dratEl.value, 10) || 0;
+            const drepEl = document.getElementById(`edit-alt-${idx}-drep`);
+            if (drepEl) d.dr_repeat = Boolean(drepEl.checked);
+            const dsplEl = document.getElementById(`edit-alt-${idx}-dspl`);
+            if (dsplEl) d.dam_split = Boolean(dsplEl.checked);
             for (let w = 1; w <= 4; w++) {
                 const wEl = document.getElementById(`edit-alt-w${w}-${idx}`);
                 if (wEl) d[`ward${w}`] = wEl.value;
@@ -2498,18 +2522,28 @@
                                 <label style="display:flex; align-items:center; gap:6px; color:#f1c40f; font-size:0.86em; margin-bottom:8px; cursor:pointer;">
                                     <input type="checkbox" id="adv-cda-custom" onchange="syncCdaFieldsState()"> Включить ручную настройку цифр CDA (иначе берётся готовый профиль юнита)
                                 </label>
+                                ${(() => {
+                                    const dynLv = Math.max(2, Math.min(99, Number(raw.DYN_UPG_LV ?? 10)));
+                                    const dyn1Label = dynLv <= 2 ? 'Уровень 2' : `Уровни 2–${dynLv}`;
+                                    const dyn2Label = `Уровни ${dynLv + 1}–99`;
+                                    return `
+                                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px; padding:4px 8px; background:rgba(241,196,15,0.06); border:1px solid rgba(241,196,15,0.22); border-radius:5px; font-size:0.84em;">
+                                    <span style="color:#ccc;">Переходный уровень (<b>DYN_UPG_LV</b> — до какого работает DYN_UPG1):</span>
+                                    <input type="number" id="adv-dyn-lv" class="u-edit-input u-edit-num" min="2" max="98" value="${dynLv}" oninput="updateDynUpgLvLabels(this.value)">
+                                </div>
                                 <div id="cda-inputs-grid" style="display:grid; grid-template-columns:1fr 1fr; gap:10px; font-size:0.82em;">
                                     <div>
-                                        <div style="color:#f1c40f; font-weight:bold; margin-bottom:4px;">DYN_UPG1 (Уровни 2–10)</div>
+                                        <div id="cda1-range-title" style="color:#f1c40f; font-weight:bold; margin-bottom:4px;">DYN_UPG1 (${dyn1Label})</div>
                                         <select id="adv-dyn1-id" class="u-edit-input searchable-select" style="width:100%; margin-bottom:6px;" onchange="onSelectCdaPreset(1, this.value)">${buildCdaDonorOptions(1, raw.DYN_UPG1)}</select>
                                         ${buildCdaInputs(1, raw.CDA1)}
                                     </div>
                                     <div>
-                                        <div style="color:#f1c40f; font-weight:bold; margin-bottom:4px;">DYN_UPG2 (Уровни 11–99)</div>
+                                        <div id="cda2-range-title" style="color:#f1c40f; font-weight:bold; margin-bottom:4px;">DYN_UPG2 (${dyn2Label})</div>
                                         <select id="adv-dyn2-id" class="u-edit-input searchable-select" style="width:100%; margin-bottom:6px;" onchange="onSelectCdaPreset(2, this.value)">${buildCdaDonorOptions(2, raw.DYN_UPG2)}</select>
                                         ${buildCdaInputs(2, raw.CDA2)}
                                     </div>
-                                </div>
+                                </div>`;
+                                })()}
                             </div>
                         </details>
                     </div>
@@ -2640,6 +2674,14 @@
                 syncCdaFieldsState();
                 attachSearchToSelects();
             }
+        }
+
+        function updateDynUpgLvLabels(rawVal) {
+            const lv = Math.max(2, Math.min(98, parseInt(rawVal, 10) || 10));
+            const t1 = document.getElementById('cda1-range-title');
+            const t2 = document.getElementById('cda2-range-title');
+            if (t1) t1.innerText = lv <= 2 ? 'DYN_UPG1 (Уровень 2)' : `DYN_UPG1 (Уровни 2–${lv})`;
+            if (t2) t2.innerText = `DYN_UPG2 (Уровни ${lv + 1}–99)`;
         }
 
         function syncCdaFieldsState() {
@@ -3149,6 +3191,7 @@
                 cda_manual: cdaCustom,
                 DYN_UPG1: document.getElementById('adv-dyn1-id')?.value.trim() || 'G000000000',
                 DYN_UPG2: document.getElementById('adv-dyn2-id')?.value.trim() || 'G000000000',
+                DYN_UPG_LV: Math.max(2, Math.min(98, parseInt(document.getElementById('adv-dyn-lv')?.value, 10) || 10)),
                 CDA1: collectCda(1),
                 CDA2: collectCda(2),
                 ...leaderPayload

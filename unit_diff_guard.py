@@ -168,6 +168,8 @@ def build_overwrite_diff_plan(
         for ic in ("UNIT_CAT", "BRANCH", "SUBRACE", "DEATH_ANIM", "REGEN", "XP_KILLED"):
             if ic in adv_dbf and adv_dbf[ic] is not None:
                 unit_checks.append((int(adv_dbf[ic]), int(src_row.get(ic) or 0)))
+        if "DYN_UPG_LV" in adv_dbf and adv_dbf["DYN_UPG_LV"] is not None:
+            unit_checks.append((int(adv_dbf["DYN_UPG_LV"]), int(src_row.get("DYN_UPG_LV") or 10)))
         for bc in ("SIZE_SMALL", "ATCK_TWICE", "WATER_ONLY"):
             if bc in adv_dbf and adv_dbf[bc] is not None:
                 unit_checks.append((bool(adv_dbf[bc]), bool(src_row.get(bc) in (True, "T", "t", 1))))
