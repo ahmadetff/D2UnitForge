@@ -128,9 +128,9 @@ def get_reach_registry(dbf_dir: str, force_reload: bool = False) -> dict:
     return _CACHE
 
 
-def get_reach_ui_options(dbf_dir: str) -> dict:
+def get_reach_ui_options(dbf_dir: str, force_reload: bool = False) -> dict:
     """Возвращает данные для фронтенда: флаг is_extended и список [[id, label, targets_desc], ...]."""
-    reg = get_reach_registry(dbf_dir)
+    reg = get_reach_registry(dbf_dir, force_reload=force_reload)
     options = [
         [rid, reg["names"][rid], reg["targets"].get(rid, "1")]
         for rid in sorted(reg["names"].keys())

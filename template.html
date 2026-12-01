@@ -965,6 +965,9 @@
             <button id="btn-mods" class="drawer-btn" onclick="openModManager()" title="Менеджер модов: упаковка изменений и установка модов">
                 <span>📦 Моды</span>
             </button>
+            <button id="btn-csv-sync" class="drawer-btn" onclick="openCsvSyncModal()" title="Массовый экспорт и импорт баланса через CSV (Excel / Google Таблицы)">
+                <span>📊 CSV Баланс</span>
+            </button>
             <button id="btn-validate-db" class="drawer-btn" onclick="openDbValidator()" title="Проверить таблицы DBF и архивы на ошибки, битые ссылки и причины вылетов">
                 <span>🩺 Целостность файлов</span>
             </button>
@@ -1651,6 +1654,7 @@
         let pendingCapitalContext = null;
         let draftAttacks = [];
         let draftAssets = { face: "", battle: "", iso: "", sound: "" };
+        let dirtyAssets = { face: false, battle: false, iso: false, sound: false };
         let orphanAssetsCache = { faces: [], battles: [], voices: [] };
 
         async function loadOrphanAssets() {
@@ -1707,6 +1711,7 @@
 
         function onChangeAssetDonor(kind, donorUid) {
             draftAssets[kind] = donorUid;
+            dirtyAssets[kind] = true;
             const donorUnit = allUnits.find(u => u.id === donorUid);
             if (kind === 'face') {
                 const portImg = document.getElementById('det-portrait');
@@ -2935,6 +2940,12 @@
 
             const isNewTemplate = Boolean(currentOpenedUnit.is_create_template);
             const raw = currentOpenedUnit.raw_dbf || {};
+            dirtyAssets = {
+                face: isNewTemplate,
+                battle: isNewTemplate,
+                iso: isNewTemplate,
+                sound: isNewTemplate,
+            };
             if (isNewTemplate) {
                 draftAssets = {
                     face: "G000UU0001",
@@ -3153,16 +3164,14 @@
             const curIsoDonor = (document.getElementById('adv-asset-iso')?.value || draftAssets.iso || origBatDonor).toUpperCase();
             const curSoundDonor = (document.getElementById('adv-asset-sound')?.value || draftAssets.sound || origVoiceDonor).toUpperCase();
 
-            const isAssetsDirty = Boolean(currentOpenedUnit.is_create_template)
-                || (curFaceDonor !== origPortDonor)
-                || (isAdvancedEdit && (curBatDonor !== origBatDonor || curIsoDonor !== origBatDonor || curSoundDonor !== origVoiceDonor));
+            const isNewUnitFlag = Boolean(currentOpenedUnit.is_create_template);
+            const partialAssets = {};
+            if (isNewUnitFlag || dirtyAssets.face) partialAssets.face = curFaceDonor;
+            if (isNewUnitFlag || (isAdvancedEdit && dirtyAssets.battle)) partialAssets.battle = curBatDonor;
+            if (isNewUnitFlag || (isAdvancedEdit && dirtyAssets.iso)) partialAssets.iso = curIsoDonor;
+            if (isNewUnitFlag || (isAdvancedEdit && dirtyAssets.sound)) partialAssets.sound = curSoundDonor;
 
-            const assetsPayload = isAssetsDirty ? {
-                face: curFaceDonor,
-                battle: curBatDonor,
-                iso: curIsoDonor,
-                sound: curSoundDonor,
-            } : null;
+            const assetsPayload = Object.keys(partialAssets).length > 0 ? partialAssets : null;
 
             const capCtxToReturn = pendingCapitalContext;
             closeSaveUnitChoice();
@@ -4004,6 +4013,14 @@
                 EDIT_UNIT_MODIFS = (umodData && Array.isArray(umodData.options)) ? umodData.options : [];
                 HAS_EXT_ATTACK_COLS = Boolean(extAtkData && extAtkData.has_ext_attack_cols);
                 updateGameDirLabel(dirData.game_dir, dirData.valid);
+                let hidden = Boolean(dirData.hide_startup_warn);
+                try {
+                    if (localStorage.getItem('d2uf_hide_startup_warn') === '1') hidden = true;
+                } catch (e) {}
+                if (!hidden) {
+                    const warnModal = document.getElementById('startup-warn-modal');
+                    if (warnModal) warnModal.style.display = 'flex';
+                }
                 applyFilters();
                 checkUpdatesSilently();
                 setInterval(() => { fetch('/api/progress').catch(() => {}); }, 3000);
@@ -4020,21 +4037,11 @@
                 try {
                     localStorage.setItem('d2uf_hide_startup_warn', '1');
                 } catch (e) {}
+                fetch('/api/hide_startup_warn', { method: 'POST' }).catch(() => {});
             }
             const modal = document.getElementById('startup-warn-modal');
             if (modal) modal.style.display = 'none';
         }
-
-        window.addEventListener('DOMContentLoaded', () => {
-            let hidden = false;
-            try {
-                hidden = (localStorage.getItem('d2uf_hide_startup_warn') === '1');
-            } catch (e) {}
-            if (!hidden) {
-                const modal = document.getElementById('startup-warn-modal');
-                if (modal) modal.style.display = 'flex';
-            }
-        });
 
         initApp();
 
@@ -4224,6 +4231,128 @@
     </div>
 </div>
 
+<div class="save-choice-overlay" id="csv-sync-modal" style="z-index: 272;" onclick="if(event.target===this) this.style.display='none'">
+    <div class="save-choice-box" style="width: 620px; max-width: 94vw; border-color: #2ecc71; padding: 20px 24px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #2c2c38; padding-bottom:10px;">
+            <span style="color:#2ecc71; font-weight:bold; font-size:1.12em;">📊 Массовый баланс через CSV (Excel / Google Таблицы)</span>
+            <button class="btn-back" style="margin-top:0; padding:4px 12px;" onclick="document.getElementById('csv-sync-modal').style.display='none'">✕</button>
+        </div>
+
+        <div style="background:#14141a; border:1px solid #2e2e3a; border-radius:8px; padding:12px 14px; display:flex; flex-direction:column; gap:8px;">
+            <div style="color:#f1c40f; font-weight:bold; font-size:0.9em;">1. Выгрузить таблицы в CSV (UTF-8 для Excel)</div>
+            <div style="display:flex; flex-wrap:wrap; gap:12px; font-size:0.86em; color:#ddd;">
+                <label><input type="checkbox" class="csv-exp-chk" value="Gunits" checked> Gunits (юниты)</label>
+                <label><input type="checkbox" class="csv-exp-chk" value="GDynUpgr" checked> GDynUpgr (прокачка)</label>
+                <label><input type="checkbox" class="csv-exp-chk" value="Gattacks" checked> Gattacks (атаки)</label>
+                <label><input type="checkbox" class="csv-exp-chk" value="Tglobal"> Tglobal (тексты)</label>
+                <label><input type="checkbox" class="csv-exp-chk" value="Gbuild"> Gbuild (здания)</label>
+            </div>
+            <button type="button" class="btn-back" style="margin-top:4px; border-color:#f1c40f; color:#f1c40f; align-self:flex-start;" onclick="downloadCsvZip()">⬇ Скачать ZIP с CSV-таблицами</button>
+        </div>
+
+        <div style="background:#14141a; border:1px solid #2e2e3a; border-radius:8px; padding:12px 14px; display:flex; flex-direction:column; gap:8px;">
+            <div style="color:#2ecc71; font-weight:bold; font-size:0.9em;">2. Загрузить изменённые CSV обратно в игру (можно сразу несколько файлов)</div>
+            <input type="file" id="csv-imp-files" accept=".csv" multiple class="u-edit-input" style="width:100%; box-sizing:border-box; padding:6px;" onchange="previewCsvImport()">
+            <div id="csv-imp-preview" style="font-size:0.84em; color:#ccc; line-height:1.45; max-height:180px; overflow-y:auto;"></div>
+            <button type="button" id="btn-csv-apply" class="btn-back" style="display:none; margin-top:4px; border-color:#2ecc71; color:#2ecc71; background:rgba(46,204,113,0.14); font-weight:bold;" onclick="applyCsvImport()">✔ Применить изменения с созданием бэкапа</button>
+        </div>
+    </div>
+</div>
+
+<script>
+let cachedCsvFilesPayload = [];
+
+function openCsvSyncModal() {
+    cachedCsvFilesPayload = [];
+    document.getElementById('csv-imp-files').value = '';
+    document.getElementById('csv-imp-preview').innerHTML = '';
+    document.getElementById('btn-csv-apply').style.display = 'none';
+    document.getElementById('csv-sync-modal').style.display = 'flex';
+}
+
+async function downloadCsvZip() {
+    const selected = Array.from(document.querySelectorAll('.csv-exp-chk:checked')).map(c => c.value);
+    if (!selected.length) { await uiAlert('Выберите хотя бы одну таблицу для экспорта.'); return; }
+    try {
+        const resp = await fetch('/api/export_csv?tables=' + encodeURIComponent(selected.join(',')) + '&t=' + Date.now());
+        const res = await resp.json();
+        if (res.ok) {
+            await uiAlert(res.message);
+        } else if (res.message && res.message !== 'cancelled') {
+            await uiAlert('Ошибка экспорта: ' + res.message);
+        }
+    } catch (e) {
+        await uiAlert('Ошибка выгрузки CSV: ' + e);
+    }
+}
+
+async function readCsvFileSmart(file) {
+    const buf = await file.arrayBuffer();
+    try {
+        return new TextDecoder('utf-8', { fatal: true }).decode(buf);
+    } catch (e) {
+        return new TextDecoder('windows-1251').decode(buf);
+    }
+}
+
+async function previewCsvImport() {
+    const input = document.getElementById('csv-imp-files');
+    const prevEl = document.getElementById('csv-imp-preview');
+    const applyBtn = document.getElementById('btn-csv-apply');
+    applyBtn.style.display = 'none';
+    cachedCsvFilesPayload = [];
+    if (!input.files || !input.files.length) return;
+
+    prevEl.innerHTML = 'Анализ CSV-файлов...';
+    for (const f of input.files) {
+        const text = await readCsvFileSmart(f);
+        cachedCsvFilesPayload.push({ filename: f.name, text });
+    }
+
+    const resp = await fetch('/api/import_csv', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dry_run: true, files: cachedCsvFilesPayload })
+    });
+    const res = await resp.json();
+    if (!res.ok) {
+        prevEl.innerHTML = `<span style="color:#ff7675;">${res.message}</span>`;
+        return;
+    }
+    prevEl.innerHTML = (res.tables || []).map(t => `
+        <div style="padding:6px 8px; margin-bottom:5px; background:#1b1b24; border-radius:6px; border-left:3px solid ${t.updated_rows > 0 ? '#2ecc71' : '#666'};">
+            <b>${t.filename}</b> → <code>${t.target_dbf}</code>:
+            ${t.updated_rows > 0
+                ? `<span style="color:#2ecc71;">изменится ${t.updated_rows} строк (${t.changed_cells} ячеек)</span><br><span style="color:#888; font-size:0.9em;">Поля: ${t.changed_cols.join(', ')}</span>${(t.diff_preview && t.diff_preview.length) ? `<div style="margin-top:4px; color:#aaa; font-size:0.85em; font-family:monospace;">${t.diff_preview.join('<br>')}</div>` : ''}`
+                : '<span style="color:#888;">изменений не найдено</span>'}
+        </div>
+    `).join('');
+    if (Array.isArray(res.errors) && res.errors.length > 0) {
+        prevEl.innerHTML += `<div style="margin-top:6px; color:#f39c12; font-size:0.86em;">⚠ Предупреждения: ${res.errors.slice(0, 5).join('; ')}</div>`;
+    }
+    if (res.has_changes) applyBtn.style.display = 'inline-block';
+}
+
+async function applyCsvImport() {
+    if (!cachedCsvFilesPayload.length) return;
+    showBusyOverlay('Импорт баланса из CSV в DBF...');
+    try {
+        const resp = await fetch('/api/import_csv', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ dry_run: false, files: cachedCsvFilesPayload })
+        });
+        const res = await resp.json();
+        if (!res.ok) { await uiAlert('Ошибка: ' + res.message); return; }
+        document.getElementById('csv-sync-modal').style.display = 'none';
+        catalogCacheBust = Date.now();
+        await reloadCatalogData();
+        await uiAlert(res.message);
+    } finally {
+        hideBusyOverlay();
+    }
+}
+</script>
 <script src="/portrait_studio.js"></script>
 </body>
 </html>

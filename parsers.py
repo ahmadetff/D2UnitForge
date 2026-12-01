@@ -98,9 +98,13 @@ def parse_capital_icons_ff(filepath):
             raw_images[f_uid] = blocks[f_uid]
         p += 260
 
-    idx_data = blocks.get(name_to_uid.get("-INDEX.OPT"), b"")
-    img_opt = blocks.get(name_to_uid.get("-IMAGES.OPT"), b"")
-    anims_data = blocks.get(name_to_uid.get("-ANIMS.OPT"), b"")
+    idx_uid = next((uid for n, uid in name_to_uid.items() if n.endswith("INDEX.OPT")), None)
+    opt_uid = next((uid for n, uid in name_to_uid.items() if n.endswith("IMAGES.OPT")), None)
+    anims_uid = next((uid for n, uid in name_to_uid.items() if n.endswith("ANIMS.OPT")), None)
+
+    idx_data = blocks.get(idx_uid, b"") if idx_uid else b""
+    img_opt = blocks.get(opt_uid, b"") if opt_uid else b""
+    anims_data = blocks.get(anims_uid, b"") if anims_uid else b""
     if not (idx_data and img_opt and anims_data):
         return {}
 
@@ -1215,8 +1219,65 @@ def parse_capitals_data(lazy_media=False):
                     "is_overlay": (not bid) and bool(sp_info.get("is_overlay")),
                     "src": (f"/api/capital_sprite/{spr_name}" if lazy_media else sp_info["src"])
                 })
-                if bid and meta:
+                if bid and meta and not any(x["bid"] == bid for x in capitals[curr_race]["buildings"]):
                     capitals[curr_race]["buildings"].append(meta)
+
+    # Подтягиваем все здания расы из Gbuild.dbf, даже если у модового здания нет отдельного спрайта в capital.dat
+    race_prefix_to_cap = {
+        "G000RR0000": "HUMAN",
+        "G000RR0001": "DWARF",
+        "G000RR0002": "HERETIC",
+        "G000RR0003": "UNDEAD",
+        "G000RR0005": "ELF",
+    }
+    # Определяем префиксы зданий (G000BB / G001BB и т.д.) по уже найденным зданиям каждой расы
+    cap_building_prefixes = {}
+    for ckey, cdata in capitals.items():
+        prefs = set()
+        for existing_b in cdata["buildings"]:
+            ebid = existing_b["bid"]
+            if len(ebid) >= 6:
+                prefs.add(ebid[:6])
+        cap_building_prefixes[ckey] = prefs
+
+    for bid, meta in build_meta.items():
+        if not bid or bid == "G000000000":
+            continue
+        # Определяем, к какой столице относится здание: по цепочке REQUIRED или по префиксу
+        target_cap = None
+        for ckey, cdata in capitals.items():
+            if any(x["bid"] == bid for x in cdata["buildings"]):
+                target_cap = ckey
+                break
+        if not target_cap:
+            # Ищем по родительскому зданию REQUIRED
+            visited_req = set()
+            cur_req = meta.get("req")
+            while cur_req and cur_req not in visited_req:
+                visited_req.add(cur_req)
+                for ckey, cdata in capitals.items():
+                    if any(x["bid"] == cur_req for x in cdata["buildings"]):
+                        target_cap = ckey
+                        break
+                if target_cap:
+                    break
+                cur_req = build_meta.get(cur_req, {}).get("req")
+        if not target_cap and len(bid) >= 6:
+            # Ищем по юнитам, которых нанимает/улучшает это здание
+            evos = meta.get("evos") or []
+            for ev in evos:
+                to_u = units_info.get(ev.get("to_uid", ""))
+                if to_u:
+                    # Ищем расу юнита из gunits
+                    u_row = next((u for u in gunits if str(u.get("UNIT_ID", "")).strip().upper() == to_u["uid"]), None)
+                    if u_row:
+                        r_id = str(u_row.get("RACE_ID", "")).strip().upper()
+                        if r_id in race_prefix_to_cap:
+                            target_cap = race_prefix_to_cap[r_id]
+                            break
+
+        if target_cap and not any(x["bid"] == bid for x in capitals[target_cap]["buildings"]):
+            capitals[target_cap]["buildings"].append(meta)
 
     for r in capitals:
         blds = capitals[r]["buildings"]

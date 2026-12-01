@@ -53,8 +53,8 @@ def get_frames_list():
                 if bbox:
                     fim_rgba = fim_rgba.crop(bbox)
                 fw, fh = fim_rgba.size
-                target_h = 260
-                target_w = max(150, int(round(fw * (target_h / max(1, fh)))))
+                target_h = 420
+                target_w = max(240, int(round(fw * (target_h / max(1, fh)))))
                 buf = io.BytesIO()
                 fim_rgba.save(buf, format="PNG")
                 b64 = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
@@ -81,82 +81,6 @@ def check_unit_base_dependency(unit_uid: str):
         return {"has_base": True, "base_uid": base_u}
     return {"has_base": False, "base_uid": ""}
 
-
-def _get_events_piece_layout(h: cw.GraphicsFfHandler, unit_uid: str):
-    idx_fid = h._find_system_file("INDEX.OPT")
-    opt_fid = h._find_system_file("IMAGES.OPT")
-    png_fid = h.files.get(f"{unit_uid.upper()}.PNG")
-    if not idx_fid or not opt_fid or not png_fid:
-        return None
-
-    idx_data = bytes(h.active_records[idx_fid]["raw_block"][:h.active_records[idx_fid]["size"]])
-    opt_data = bytes(h.active_records[opt_fid]["raw_block"][:h.active_records[opt_fid]["size"]])
-    png_bytes = bytes(h.active_records[png_fid]["raw_block"][:h.active_records[png_fid]["size"]])
-    orig_atlas = Image.open(io.BytesIO(png_bytes))
-
-    target_rec = None
-    if hasattr(h, "index_records") and unit_uid.upper() in h.index_records:
-        ir = h.index_records[unit_uid.upper()]
-        target_rec = (ir["a"], ir["b"])
-    else:
-        count, = struct.unpack_from("<I", idx_data, 0)
-        p = 8
-        for _ in range(count):
-            if p >= len(idx_data):
-                break
-            end = idx_data.find(b"\x00", p)
-            if end == -1:
-                break
-            nm = idx_data[p:end].decode("ascii", errors="ignore").upper()
-            p = end + 1
-            if p + 12 <= len(idx_data):
-                a, b, c = struct.unpack_from("<III", idx_data, p)
-                p += 12
-            elif p + 8 <= len(idx_data):
-                a, b = struct.unpack_from("<II", idx_data, p)
-                p += 8
-            else:
-                break
-            if nm == unit_uid.upper():
-                target_rec = (a, b)
-                break
-
-    if not target_rec:
-        return None
-
-    desc_a, desc_b = target_rec
-    desc_bytes = opt_data[desc_a : desc_a + desc_b]
-    name_start = 1039
-    name_end = desc_bytes.find(b"\x00", name_start)
-    ptr = (name_end + 1) if (name_end != -1 and name_end - name_start <= 50) else 1050
-    num_frames, canvas_w, canvas_h = struct.unpack_from("<III", desc_bytes, ptr)
-    ptr += 12
-
-    pieces = []
-    for _ in range(num_frames):
-        if ptr + 24 > len(desc_bytes):
-            break
-        dx, dy, sx, sy, w, h_px = struct.unpack_from("<6I", desc_bytes, ptr)
-        ptr += 24
-        if w > 0 and h_px > 0:
-            pieces.append((dx, dy, sx, sy, w, h_px))
-
-    if not pieces:
-        return None
-
-    min_x = min(dx for dx, dy, sx, sy, w, h_px in pieces)
-    min_y = min(dy for dx, dy, sx, sy, w, h_px in pieces)
-    max_x = max(dx + w for dx, dy, sx, sy, w, h_px in pieces)
-    max_y = max(dy + h_px for dx, dy, sx, sy, w, h_px in pieces)
-
-    return {
-        "png_fid": png_fid,
-        "desc_a": desc_a,
-        "orig_atlas": orig_atlas,
-        "canvas_size": (canvas_w, canvas_h),
-        "content_box": (min_x, min_y, max_x, max_y),
-        "pieces": pieces,
-    }
 def _quantize_8bit(rgba_canvas: Image.Image) -> tuple[bytes, list[int]]:
     w, h = rgba_canvas.size
     px_rgba = list(rgba_canvas.getdata())
@@ -197,55 +121,133 @@ def _quantize_8bit(rgba_canvas: Image.Image) -> tuple[bytes, list[int]]:
 
 
 def _pack_events(ev_ff: Path, u_up: str, ev_img: Image.Image, grid_uid: str) -> bool:
+    """Записывает цельный 1-кадровый портрет в Events.ff без нарезки на куски (как D2ResExplorer)."""
     h = cw.GraphicsFfHandler(ev_ff)
-    grid_up = (grid_uid or "G000UU9000").strip().upper()
-    if grid_up and grid_up != u_up:
-        h.clone_unit(grid_up, u_up)
-        h.save(ev_ff)
-        h = cw.GraphicsFfHandler(ev_ff)
-
-    layout = _get_events_piece_layout(h, u_up)
-    if not layout:
+    idx_fid = h._find_system_file("INDEX.OPT")
+    opt_fid = h._find_system_file("IMAGES.OPT")
+    if not idx_fid or not opt_fid:
         return False
 
-    bx1, by1, bx2, by2 = layout["content_box"]
-    box_w, box_h = max(1, bx2 - bx1), max(1, by2 - by1)
+    # 1. Холст 350x450, но саму рамку вписываем во внутреннюю область ~282x362 (как в ванильных портретах)
+    canvas_w, canvas_h = 350, 450
+    inner_w, inner_h = 282, 362
     src_w, src_h = ev_img.size
-    scale = min(box_w / max(1, src_w), box_h / max(1, src_h)) * 0.88
+    scale = min(inner_w / max(1, src_w), inner_h / max(1, src_h))
     new_w = max(1, int(round(src_w * scale)))
     new_h = max(1, int(round(src_h * scale)))
     fitted = ev_img.resize((new_w, new_h), Image.Resampling.LANCZOS).convert("RGBA")
 
-    paste_x = bx1 + (box_w - new_w) // 2
-    paste_y = max(by1, by1 + (box_h - new_h) // 2 - 6)
-    full_canvas = Image.new("RGBA", layout["canvas_size"], (0, 0, 0, 0))
-    full_canvas.paste(fitted, (paste_x, paste_y))
+    paste_x = (canvas_w - new_w) // 2 - 4
+    paste_y = (canvas_h - new_h) // 2 - 6
+    full_canvas = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+    full_canvas.paste(fitted, (max(0, paste_x), max(0, paste_y)))
+    png_bytes, new_pal = _quantize_8bit(full_canvas)
 
-    atlas_rgba = Image.new("RGBA", layout["orig_atlas"].size, (0, 0, 0, 0))
-    for dx, dy, sx, sy, w, h_px in layout["pieces"]:
-        part = full_canvas.crop((dx, dy, dx + w, dy + h_px))
-        atlas_rgba.paste(part, (sx, sy))
+    # 2. Создаём или обновляем блок <UNIT_ID>.PNG в Events.ff
+    png_name = f"{u_up}.PNG"
+    if png_name in h.files:
+        target_png_fid = h.files[png_name]
+    else:
+        target_png_fid = max(h.all_records.keys()) + 1
 
-    png_bytes, new_pal = _quantize_8bit(atlas_rgba)
+    new_png_rec = {
+        "unk1": 0, "id": target_png_fid, "size": len(png_bytes), "real_size": len(png_bytes),
+        "is_not_deleted": 1, "magic": 0, "raw_block": bytearray(png_bytes),
+    }
+    if target_png_fid in h.active_records:
+        h.record_list.remove(h.active_records[target_png_fid])
+    h.record_list.append(new_png_rec)
+    h.active_records[target_png_fid] = new_png_rec
+    h.all_records[target_png_fid] = new_png_rec
+    h.files[png_name] = target_png_fid
 
-    opt_fid = h._find_system_file("IMAGES.OPT")
-    if opt_fid and opt_fid in h.active_records:
-        opt_rec = h.active_records[opt_fid]
-        opt_buf = opt_rec["raw_block"]
-        pal_off = layout["desc_a"] + 11
-        if pal_off + 1024 <= len(opt_buf) and bytes(opt_buf[pal_off : pal_off + 3]) == b"\xff\x00\xff":
-            rgb_pal = bytearray(1024)
-            it_pal = iter(new_pal)
-            for idx_c in range(256):
-                r_c, g_c, b_c = next(it_pal), next(it_pal), next(it_pal)
-                rgb_pal[idx_c * 4 : idx_c * 4 + 4] = bytes([r_c, g_c, b_c, 0x00])
-            opt_buf[pal_off : pal_off + 1024] = rgb_pal
-            opt_rec["real_size"] = opt_rec["size"]
+    # 3. Собираем чистый 1-кадровый дескриптор для -IMAGES.OPT (без кусков!)
+    opt_rec = h.active_records[opt_fid]
+    opt_buf = bytearray(opt_rec["raw_block"][:opt_rec["size"]])
 
-    rec = h.active_records[layout["png_fid"]]
-    rec["raw_block"] = bytearray(png_bytes)
-    rec["size"] = len(png_bytes)
-    rec["real_size"] = len(png_bytes)
+    # Берём реальные 1039 байт заголовка из существующего дескриптора в -IMAGES.OPT
+    donor_pos = opt_buf.find(b"G000UU0001\x00")
+    if donor_pos < 1039:
+        donor_pos = opt_buf.find(b"G000UU")
+    if donor_pos >= 1039:
+        tpl_desc = bytearray(opt_buf[donor_pos - 1039 : donor_pos])
+    else:
+        tpl_desc = bytearray(1039)
+        tpl_desc[0:3] = b"\x01\x00\x00"
+
+    struct.pack_into("<II", tpl_desc, 3, canvas_w, canvas_h)
+    pal_off = 11
+    it_pal = iter(new_pal)
+    for idx_c in range(256):
+        r_c, g_c, b_c = next(it_pal), next(it_pal), next(it_pal)
+        tpl_desc[pal_off + idx_c * 4 : pal_off + idx_c * 4 + 4] = bytes([r_c, g_c, b_c, 0x00])
+
+    desc_bytes = bytearray(tpl_desc)
+    desc_bytes += u_up.encode("ascii") + b"\x00"
+    desc_bytes += struct.pack("<III", 1, canvas_w, canvas_h)
+    desc_bytes += struct.pack("<6I", 0, 0, 0, 0, canvas_w, canvas_h)
+    desc_len = len(desc_bytes)
+
+    new_a = len(opt_buf)
+    opt_buf.extend(desc_bytes)
+    opt_rec["raw_block"] = opt_buf
+    opt_rec["size"] = len(opt_buf)
+    opt_rec["real_size"] = len(opt_buf)
+
+    # 4. Обновляем или вставляем запись в -INDEX.OPT (GraphicsFfHandler.save отсортирует его сам)
+    idx_rec = h.active_records[idx_fid]
+    idx_data = bytes(idx_rec["raw_block"][:idx_rec["size"]])
+    count, first_fid = struct.unpack_from("<II", idx_data, 0)
+    records = []
+    p = 8
+    for _ in range(count):
+        if p >= len(idx_data):
+            break
+        ne = idx_data.find(b"\x00", p)
+        if ne == -1:
+            break
+        rn = idx_data[p:ne]
+        p = ne + 1
+        if p + 12 <= len(idx_data):
+            a, b, c = struct.unpack_from("<III", idx_data, p)
+            p += 12
+        else:
+            a, b = struct.unpack_from("<II", idx_data, p)
+            c = None
+            p += 8
+        records.append({"name": rn.decode("ascii", errors="ignore").upper(), "raw_name": rn, "a": a, "b": b, "c": c})
+
+    for i, r in enumerate(records):
+        r["own_fid"] = first_fid if i == 0 else records[i - 1]["c"]
+
+    existing = next((r for r in records if r["name"] == u_up), None)
+    if existing:
+        existing["own_fid"] = target_png_fid
+        existing["a"] = new_a
+        existing["b"] = desc_len
+    else:
+        records.append({
+            "name": u_up,
+            "raw_name": u_up.encode("ascii"),
+            "a": new_a,
+            "b": desc_len,
+            "c": None,
+            "own_fid": target_png_fid,
+        })
+
+    records.sort(key=lambda x: x["raw_name"])
+    new_idx = bytearray(struct.pack("<II", len(records), records[0]["own_fid"]))
+    for i, r in enumerate(records):
+        new_idx += r["raw_name"] + b"\x00"
+        if i < len(records) - 1:
+            new_idx += struct.pack("<III", r["a"], r["b"], records[i + 1]["own_fid"])
+        else:
+            new_idx += struct.pack("<II", r["a"], r["b"])
+
+    idx_rec["raw_block"] = new_idx
+    idx_rec["size"] = len(new_idx)
+    idx_rec["real_size"] = len(new_idx)
+
     h.save(ev_ff)
     return True
 

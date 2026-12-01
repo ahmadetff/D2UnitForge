@@ -716,11 +716,19 @@
       groups[gk].push(b);
     });
 
-    ["0", "1", "2", "3", "4", "SPECIAL"].forEach(gk => {
+    const orderedKeys = ["0", "1", "2", "3", "4"];
+    Object.keys(groups)
+      .filter(k => k !== "SPECIAL" && !orderedKeys.includes(k))
+      .sort((a, b) => Number(a) - Number(b))
+      .forEach(k => orderedKeys.push(k));
+    orderedKeys.push("SPECIAL");
+
+    orderedKeys.forEach(gk => {
       if (!groups[gk]) return;
       const row = document.createElement('div');
       row.className = 'branch-row';
-      row.innerHTML = `<div class="branch-title">${BRANCH_LABELS[gk] || 'Ветка'}</div>`;
+      const bTitle = BRANCH_LABELS[gk] || (gk !== "SPECIAL" ? `Ветка #${gk}` : 'Храм, Лавка и Гильдия');
+      row.innerHTML = `<div class="branch-title">${bTitle}</div>`;
       const listDiv = document.createElement('div');
       listDiv.className = 'nodes-list';
 

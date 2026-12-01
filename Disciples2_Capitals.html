@@ -1,0 +1,984 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>Интерактивная столица и дерево строительства Disciples 2</title>
+<style>
+  body { background: #0b0b0e; color: #e0e0e0; font-family: 'Segoe UI', sans-serif; margin: 0; padding: 15px; display: flex; flex-direction: column; align-items: center; }
+  .top-bar { display: flex; gap: 10px; margin-bottom: 14px; align-items: center; flex-wrap: wrap; }
+  button { background: #1e1e26; color: #ccc; border: 1px solid #444; padding: 7px 15px; cursor: pointer; border-radius: 6px; font-weight: bold; transition: 0.2s; }
+  button:hover { border-color: #f1c40f; color: #fff; }
+  button.active { border-color: #f1c40f; color: #f1c40f; background: rgba(241, 196, 15, 0.15); }
+  .workspace { display: flex; gap: 20px; align-items: flex-start; max-width: 1420px; width: 100%; justify-content: center; flex-wrap: wrap; }
+  .stage-wrap { display: flex; flex-direction: column; align-items: center; }
+  .race-leaders-bar {
+    width: 640px;
+    margin-top: 10px;
+    background: #14141a;
+    border: 1px solid #333;
+    border-radius: 8px;
+    padding: 8px 12px;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .race-leaders-title {
+    color: #aaa;
+    font-size: 0.78em;
+    text-transform: uppercase;
+    letter-spacing: 0.8px;
+    font-weight: bold;
+    display: flex;
+    justify-content: space-between;
+  }
+  .race-leaders-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 10px;
+  }
+  .leader-slot-card {
+    background: #1b1b24;
+    border: 1px solid #3a3a46;
+    border-radius: 6px;
+    padding: 6px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    transition: 0.18s;
+    position: relative;
+  }
+  .leader-slot-card:hover {
+    border-color: #f1c40f;
+    background: rgba(241, 196, 15, 0.12);
+    transform: translateY(-1px);
+  }
+  .leader-slot-card img {
+    width: 42px;
+    height: 52px;
+    object-fit: cover;
+    border: 1px solid #666;
+    border-radius: 4px;
+    background: #000;
+    flex-shrink: 0;
+  }
+  .leader-slot-info {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .leader-slot-name {
+    color: #f1c40f;
+    font-size: 0.78em;
+    font-weight: bold;
+    line-height: 1.15;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .leader-slot-uid {
+    color: #777;
+    font-size: 0.68em;
+    font-family: monospace;
+    margin-top: 2px;
+  }
+  .stage { position: relative; width: 640px; height: 600px; border: 2px solid #f1c40f; background: #000; overflow: hidden; box-shadow: 0 0 30px rgba(0,0,0,0.8); border-radius: 6px; }
+  .layer { position: absolute; transition: opacity 0.3s ease, filter 0.2s ease; }
+  .layer.building { cursor: pointer; }
+  .layer.building:hover { filter: drop-shadow(0 0 6px #f1c40f) brightness(1.15); }
+  .layer.unbuilt { opacity: 0; pointer-events: none; }
+  .tree-panel { flex: 1; min-width: 480px; max-width: 720px; background: #14141a; border: 1px solid #333; border-radius: 8px; padding: 15px; box-sizing: border-box; max-height: 760px; overflow-y: auto; }
+  .branch-row { margin-bottom: 14px; padding-bottom: 10px; border-bottom: 1px solid #252530; }
+  .branch-title { color: #888; font-size: 0.8em; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 8px; font-weight: bold; }
+  .nodes-list { display: flex; flex-wrap: wrap; gap: 10px; }
+  .bld-node { width: 76px; display: flex; flex-direction: column; align-items: center; cursor: pointer; padding: 6px; border-radius: 6px; border: 1px solid #2f2f3a; background: #1b1b22; transition: all 0.2s; position: relative; }
+  .bld-node:hover { border-color: #f1c40f; transform: translateY(-2px); }
+  .bld-node img { width: 54px; height: 54px; object-fit: contain; filter: grayscale(100%) brightness(0.45); transition: filter 0.25s; }
+  .bld-node.built { border-color: #f1c40f; background: rgba(241, 196, 15, 0.12); box-shadow: 0 0 12px rgba(241, 196, 15, 0.2); }
+  .bld-node.built img { filter: grayscale(0%) brightness(1); }
+  .bld-node.conflict { border-color: #6e2c2c; opacity: 0.45; }
+  .bld-node .node-name { font-size: 0.72em; text-align: center; color: #aaa; margin-top: 5px; line-height: 1.15; max-height: 2.3em; overflow: hidden; }
+  .bld-node.built .node-name { color: #f1c40f; font-weight: bold; }
+  .bld-node .lv-badge { position: absolute; top: 3px; right: 5px; font-size: 0.65em; color: #777; font-family: monospace; }
+  .info-modal-overlay { position: fixed; inset: 0; background: rgba(5, 5, 10, 0.78); z-index: 99999; display: none; justify-content: center; align-items: center; backdrop-filter: blur(4px); }
+  .info-card { position: relative; width: 560px; max-width: 90vw; background: linear-gradient(145deg, #1b1b22, #121217); border: 2px solid #f1c40f; border-radius: 10px; padding: 18px 22px; box-sizing: border-box; box-shadow: 0 10px 40px rgba(0, 0, 0, 0.85); }
+  .info-close-btn { position: absolute; top: 10px; right: 12px; background: none; border: none; color: #888; font-size: 1.1em; padding: 2px 6px; cursor: pointer; }
+  .info-close-btn:hover { color: #f1c40f; border: none; }
+  .info-edit-btn { position: absolute; top: 10px; right: 42px; background: none; border: 1px solid transparent; color: #888; font-size: 1.05em; padding: 2px 7px; border-radius: 5px; cursor: pointer; transition: 0.18s; }
+  .info-edit-btn:hover { color: #f1c40f; border-color: rgba(241, 196, 15, 0.5); background: rgba(241, 196, 15, 0.1); }
+  .info-header { text-align: center; color: #f1c40f; font-weight: bold; font-size: 1.2em; margin-bottom: 12px; border-bottom: 1px solid #282834; padding: 0 64px 8px 64px; }
+  .edit-input { width: 100%; box-sizing: border-box; background: #0d0d12; border: 1px solid #f1c40f; color: #f1c40f; font-weight: bold; font-size: 1em; padding: 6px 10px; border-radius: 6px; text-align: center; outline: none; }
+  .edit-textarea { width: 100%; box-sizing: border-box; min-height: 82px; background: #0d0d12; border: 1px solid #555; color: #e0e0e0; font-family: inherit; font-size: 0.92em; line-height: 1.4; padding: 8px 10px; border-radius: 6px; resize: vertical; outline: none; }
+  .edit-textarea:focus { border-color: #f1c40f; }
+  .edit-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+  .info-body { display: flex; gap: 14px; align-items: flex-start; }
+  .info-bld-icon { width: 64px; height: 64px; border: 1px solid #555; border-radius: 4px; background: #0d0d12; object-fit: contain; flex-shrink: 0; }
+  .info-desc { color: #ccc; font-size: 0.92em; line-height: 1.45; flex: 1; }
+  .evo-row { display: flex; justify-content: center; align-items: center; gap: 22px; margin-top: 14px; padding-top: 10px; border-top: 1px solid #282834; }
+  .unit-box { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+  .unit-port-wrap { position: relative; width: 60px; height: 72px; display: inline-block; }
+  .unit-port-wrap img { width: 100%; height: 100%; object-fit: cover; border: 2px solid #5a5245; border-radius: 4px; background: #000; box-sizing: border-box; display: block; }
+  .unit-box.editable { cursor: pointer; }
+  .unit-box.editable .unit-port-wrap img { border-color: #f1c40f; transition: transform 0.18s ease, box-shadow 0.18s ease; }
+  .unit-box.editable:hover .unit-port-wrap { transform: scale(1.06); }
+  .unit-box.editable:hover .unit-port-wrap img { box-shadow: 0 0 14px rgba(241, 196, 15, 0.65); }
+  .unit-box.editable .unit-port-wrap::after { content: "✎"; position: absolute; top: 2px; right: 2px; background: rgba(10,10,15,0.88); color: #f1c40f; font-size: 0.72em; line-height: 1.1; padding: 1px 4px; border-radius: 3px; border: 1px solid #f1c40f; }
+  .unit-box span { font-size: 0.8em; color: #bbb; font-weight: 600; }
+  .evo-arrow { font-size: 2em; color: #f1c40f; font-weight: bold; text-shadow: 0 0 10px rgba(241, 196, 15, 0.4); }
+
+  /* Пикер выбора солдата на замену */
+  .picker-overlay { position: fixed; inset: 0; background: rgba(5, 5, 10, 0.86); z-index: 100000; display: none; justify-content: center; align-items: center; backdrop-filter: blur(5px); }
+  .picker-card { width: 700px; max-width: 94vw; max-height: 82vh; background: #16161d; border: 2px solid #f1c40f; border-radius: 10px; padding: 18px; display: flex; flex-direction: column; gap: 12px; box-shadow: 0 15px 45px rgba(0,0,0,0.9); }
+  .picker-header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #2a2a36; padding-bottom: 8px; }
+  .picker-header h3 { margin: 0; color: #f1c40f; font-size: 1.1em; }
+  .picker-controls { display: flex; gap: 10px; align-items: center; }
+  .picker-search { flex: 1; background: #0e0e13; border: 1px solid #444; color: #fff; padding: 7px 12px; border-radius: 6px; font-size: 0.92em; outline: none; }
+  .picker-search:focus { border-color: #f1c40f; }
+  .picker-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 10px; overflow-y: auto; padding-right: 4px; }
+  .soldier-item { background: #1e1e27; border: 1px solid #333; border-radius: 6px; padding: 8px 6px; display: flex; flex-direction: column; align-items: center; cursor: pointer; transition: 0.18s; text-align: center; }
+  .soldier-item:hover { border-color: #f1c40f; background: rgba(241, 196, 15, 0.12); transform: translateY(-2px); }
+  .soldier-item img { width: 54px; height: 66px; object-fit: cover; border: 1px solid #555; border-radius: 4px; background: #000; margin-bottom: 6px; }
+  .soldier-item .s-name { font-size: 0.76em; color: #eee; font-weight: 600; line-height: 1.15; }
+  .soldier-item .s-meta { font-size: 0.68em; color: #888; margin-top: 3px; font-family: monospace; }
+
+  /* Модалка несоответствия уровней */
+  .lvl-warn-overlay { position: fixed; inset: 0; background: rgba(5, 5, 10, 0.88); z-index: 100001; display: none; justify-content: center; align-items: center; backdrop-filter: blur(5px); }
+  .lvl-warn-card { width: 480px; max-width: 92vw; background: linear-gradient(145deg, #1d1a16, #131318); border: 2px solid #f39c12; border-radius: 10px; padding: 20px 24px; box-shadow: 0 15px 45px rgba(0,0,0,0.92); display: flex; flex-direction: column; gap: 14px; }
+  .lvl-warn-title { color: #f39c12; font-weight: bold; font-size: 1.15em; text-align: center; border-bottom: 1px solid #2e2a24; padding-bottom: 8px; }
+  .lvl-warn-text { color: #ddd; font-size: 0.92em; line-height: 1.45; text-align: center; }
+  .lvl-warn-name-box { display: flex; flex-direction: column; gap: 5px; }
+  .lvl-warn-name-box label { font-size: 0.8em; color: #aaa; }
+  .lvl-warn-btns { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; }
+  .busy-overlay { position: fixed; inset: 0; background: rgba(5, 5, 10, 0.86); backdrop-filter: blur(6px); z-index: 100005; display: none; justify-content: center; align-items: center; pointer-events: all; cursor: wait; }
+  .busy-box { width: 520px; max-width: 92vw; background: linear-gradient(145deg, #181820, #101015); border: 2px solid #f1c40f; border-radius: 12px; padding: 20px 24px; box-shadow: 0 0 45px rgba(241, 196, 15, 0.3); display: flex; flex-direction: column; gap: 12px; }
+  .busy-header { display: flex; align-items: center; gap: 12px; color: #f1c40f; font-weight: bold; font-size: 1.08em; }
+  @keyframes spinLoader { to { transform: rotate(360deg); } }
+  .busy-spinner { width: 20px; height: 20px; border: 3px solid rgba(241, 196, 15, 0.25); border-top-color: #f1c40f; border-radius: 50%; animation: spinLoader 0.8s linear infinite; flex-shrink: 0; }
+  .busy-console { background: #08080c; border: 1px solid #2b2b36; border-radius: 8px; padding: 10px 12px; height: 130px; overflow-y: auto; font-family: Consolas, monospace; font-size: 0.82em; color: #a8e6cf; line-height: 1.45; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+  <div class="top-bar">
+    <button class="active" onclick="showRace('HUMAN', this)">Империя</button>
+    <button onclick="showRace('DWARF', this)">Горные Кланы</button>
+    <button onclick="showRace('HERETIC', this)">Легионы</button>
+    <button onclick="showRace('UNDEAD', this)">Нежить</button>
+    <button onclick="showRace('ELF', this)">Эльфы</button>
+    <span style="width: 15px;"></span>
+    <button onclick="setAllBuildings(true)" style="border-color:#2ecc71; color:#2ecc71;">Построить всё</button>
+    <button onclick="setAllBuildings(false)" style="border-color:#e74c3c; color:#e74c3c;">Снести всё</button>
+  </div>
+  <div class="workspace">
+    <div class="stage-wrap">
+      <div class="stage" id="stage"></div>
+      <div style="margin-top: 8px; color: #777; font-size: 0.82em;">ЛКМ — построить / снести • ПКМ — описание и эволюция воинов</div>
+      <div class="race-leaders-bar" id="race-leaders-bar">
+        <div class="race-leaders-title">
+          <span>Лидеры найма и Страж столицы (GRace.dbf)</span>
+          <span style="color:#f1c40f; font-weight:normal;">Кликните по слоту для замены</span>
+        </div>
+        <div class="race-leaders-grid" id="race-leaders-grid"></div>
+        <div id="race-guardian-slot" style="margin-top:4px; border-top:1px solid #262632; padding-top:6px;"></div>
+      </div>
+    </div>
+    <div class="tree-panel" id="tree-panel"></div>
+  </div>
+
+  <div class="info-modal-overlay" id="info-modal" onclick="if(event.target===this) closeInfoModal()">
+    <div class="info-card">
+      <button class="info-edit-btn" id="info-edit-btn" title="Редактировать название и описание" onclick="toggleBuildingEdit(true)">✎</button>
+      <button class="info-close-btn" onclick="closeInfoModal()">✕</button>
+      <div class="info-header" id="info-title"></div>
+      <div class="info-body">
+        <img id="info-icon" class="info-bld-icon" src="" style="display:none;">
+        <div class="info-desc" id="info-desc"></div>
+      </div>
+      <div class="evo-row" id="evo-row" style="display:none;"></div>
+    </div>
+  </div>
+  <div class="picker-overlay" id="soldier-picker" onclick="if(event.target===this) closeSoldierPicker()">
+    <div class="picker-card">
+      <div class="picker-header">
+        <h3 id="picker-title">Выберите солдата на замену</h3>
+        <button class="info-close-btn" style="position:static;" onclick="closeSoldierPicker()">✕</button>
+      </div>
+      <div class="picker-controls">
+        <input type="text" id="picker-search" class="picker-search" placeholder="Поиск по имени или ID..." oninput="renderSoldierGrid()">
+        <button id="btn-picker-scope" onclick="togglePickerScope()">Только текущая раса</button>
+      </div>
+      <div class="picker-grid" id="picker-grid"></div>
+    </div>
+  </div>
+
+  <div class="lvl-warn-overlay" id="lvl-warn-modal" onclick="if(event.target===this) closeLvlWarnModal()">
+    <div class="lvl-warn-card">
+      <div class="lvl-warn-title">⚠ Несоответствие уровней юнита и ветки</div>
+      <div class="lvl-warn-text" id="lvl-warn-desc"></div>
+      <div class="lvl-warn-name-box">
+        <label for="clone-unit-name">Имя нового прокачанного юнита (можно изменить):</label>
+        <input type="text" id="clone-unit-name" class="edit-input" style="text-align:left;" placeholder="Имя нового юнита...">
+      </div>
+      <div class="lvl-warn-btns">
+        <button id="btn-confirm-autoclone" onclick="confirmReplacement(true)" style="border-color:#2ecc71; color:#2ecc71; background:rgba(46,204,113,0.12); padding:9px;">✨ Создать копию с авто-прокачкой (GDynUpgr)</button>
+        <button onclick="openManualUnitEdit()" style="border-color:#3498db; color:#3498db; background:rgba(52,152,219,0.12); padding:8px;">✎ Редактировать вручную в карточке юнита</button>
+        <button onclick="confirmReplacement(false)" style="border-color:#f39c12; color:#f39c12;">Поставить как есть (без копирования)</button>
+        <button onclick="closeLvlWarnModal()">Отмена</button>
+      </div>
+    </div>
+  </div>
+<div class="picker-overlay" id="leader-picker-modal" onclick="if(event.target===this) closeLeaderPicker()">
+    <div class="picker-card" style="width: 680px;">
+      <div class="picker-header">
+        <h3 id="leader-picker-title">Замена лидера столицы (только категория 2)</h3>
+        <button class="info-close-btn" style="position:static;" onclick="closeLeaderPicker()">✕</button>
+      </div>
+      <div class="picker-controls">
+        <input type="text" id="leader-picker-search" class="picker-search" placeholder="🔍 Поиск лидера по имени или ID..." oninput="renderLeaderPickerGrid()">
+        <button id="btn-leader-scope" onclick="toggleLeaderPickerScope()">Только текущая раса</button>
+      </div>
+      <div class="picker-grid" id="leader-picker-grid"></div>
+    </div>
+  </div>
+
+  <div class="lvl-warn-overlay" id="leader-confirm-modal" onclick="if(event.target===this) closeLeaderConfirmModal()">
+    <div class="lvl-warn-card">
+      <div class="lvl-warn-title">👑 Подтверждение замены лидера столицы</div>
+      <div class="lvl-warn-text" id="leader-confirm-desc"></div>
+      <label style="display:flex; align-items:center; gap:8px; color:#2ecc71; font-size:0.9em; cursor:pointer; user-select:none;">
+        <input type="checkbox" id="chk-clone-race-leader" onchange="document.getElementById('leader-clone-name-box').style.display = this.checked ? 'flex' : 'none';" style="accent-color:#2ecc71; width:16px; height:16px;">
+        <span>Создать нового клона этого лидера (рекомендуется)</span>
+      </label>
+      <div class="lvl-warn-name-box" id="leader-clone-name-box" style="display:none;">
+        <label for="leader-clone-name">Имя нового клона лидера:</label>
+        <input type="text" id="leader-clone-name" class="edit-input" style="text-align:left;" placeholder="Имя лидера...">
+      </div>
+      <div class="lvl-warn-btns">
+        <button onclick="submitRaceLeaderChange()" style="border-color:#2ecc71; color:#2ecc71; background:rgba(46,204,113,0.14); padding:9px;">✔ Применить замену и перенести способности (GLabi)</button>
+        <button onclick="closeLeaderConfirmModal()">Отмена</button>
+      </div>
+    </div>
+  </div>
+<script>
+  let DATA = {};
+  let currentRace = 'HUMAN';
+  function uiAlert(message, title = 'Уведомление') {
+    return new Promise((resolve) => {
+      const modal = document.getElementById('custom-dialog-modal');
+      const box = document.getElementById('custom-dialog-box');
+      const titleEl = document.getElementById('custom-dialog-title');
+      const msgEl = document.getElementById('custom-dialog-msg');
+      const btnsEl = document.getElementById('custom-dialog-btns');
+
+      const isErr = /ошибка|не удалось|введите/i.test(String(message));
+      const accent = isErr ? '#e74c3c' : '#f1c40f';
+      const txtCol = isErr ? '#ff7675' : '#f1c40f';
+
+      box.style.borderColor = accent;
+      titleEl.style.color = txtCol;
+      titleEl.innerText = isErr ? '⚠ Внимание' : title;
+      msgEl.innerText = String(message ?? '');
+      btnsEl.innerHTML = '';
+
+      const btnOk = document.createElement('button');
+      btnOk.style.cssText = `flex:1; border-color:${accent}; color:${txtCol}; background:rgba(241,196,15,0.12); padding:8px;`;
+      btnOk.innerText = 'Понятно';
+      btnOk.onclick = () => {
+        modal.style.display = 'none';
+        resolve(true);
+      };
+      btnsEl.appendChild(btnOk);
+      modal.style.display = 'flex';
+    });
+  }
+
+  let busyPollTimer = null;
+
+  function showBusyOverlay(defaultTitle = "Сохранение изменений в столице...") {
+    const ov = document.getElementById('busy-overlay');
+    const titleEl = document.getElementById('busy-title');
+    const conEl = document.getElementById('busy-console');
+    if (!ov) return;
+    titleEl.innerText = defaultTitle;
+    conEl.innerText = "Запуск операции...";
+    ov.style.display = 'flex';
+
+    clearInterval(busyPollTimer);
+    busyPollTimer = setInterval(async () => {
+      try {
+        const r = await fetch('/api/progress?t=' + Date.now());
+        if (!r.ok) return;
+        const st = await r.json();
+        if (st.title) titleEl.innerText = st.title;
+        if (Array.isArray(st.logs) && st.logs.length > 0) {
+          conEl.innerText = st.logs.join('\n');
+          conEl.scrollTop = conEl.scrollHeight;
+        }
+      } catch (e) {}
+    }, 250);
+  }
+
+  function hideBusyOverlay() {
+    clearInterval(busyPollTimer);
+    busyPollTimer = null;
+    const ov = document.getElementById('busy-overlay');
+    if (ov) ov.style.display = 'none';
+  }
+  let builtSet = new Set();
+
+  const BRANCH_LABELS = {
+    "0": "Ветка воинов",
+    "1": "Ветка стрелков",
+    "2": "Ветка магов",
+    "3": "Поддержка и особые",
+    "4": "Дополнительные строения",
+    "SPECIAL": "Храм, Лавка и Гильдия"
+  };
+
+  function getBranchKey(b) {
+    if (b.cat !== 3) return "SPECIAL";
+    return b.branch !== null && b.branch !== undefined ? String(b.branch) : "3";
+  }
+
+  function demolishWithDependents(bid) {
+    builtSet.delete(bid);
+    const list = DATA[currentRace].buildings;
+    let changed = true;
+    while (changed) {
+      changed = false;
+      list.forEach(b => {
+        if (builtSet.has(b.bid) && b.req && !builtSet.has(b.req)) {
+          builtSet.delete(b.bid);
+          changed = true;
+        }
+      });
+    }
+  }
+
+  function buildWithRequirements(bid) {
+    const list = DATA[currentRace].buildings;
+    const byId = Object.fromEntries(list.map(x => [x.bid, x]));
+    const chain = [];
+    let curr = byId[bid];
+    while (curr) {
+      chain.unshift(curr);
+      curr = curr.req ? byId[curr.req] : null;
+    }
+    chain.forEach(stepBld => {
+      (stepBld.conflicts || []).forEach(confBid => {
+        if (builtSet.has(confBid)) demolishWithDependents(confBid);
+      });
+      builtSet.add(stepBld.bid);
+    });
+  }
+
+  function toggleBuilding(bid) {
+    if (builtSet.has(bid)) demolishWithDependents(bid);
+    else buildWithRequirements(bid);
+    syncVisuals();
+  }
+
+  function setAllBuildings(state) {
+    builtSet.clear();
+    if (state) {
+      const list = DATA[currentRace].buildings || [];
+      list.forEach(b => {
+        const hasBuiltConflict = (b.conflicts || []).some(c => builtSet.has(c));
+        if (!hasBuiltConflict) builtSet.add(b.bid);
+      });
+    }
+    syncVisuals();
+  }
+
+  function syncVisuals() {
+    const list = DATA[currentRace].buildings || [];
+    const byId = Object.fromEntries(list.map(x => [x.bid, x]));
+    document.querySelectorAll('#stage .layer.building').forEach(img => {
+      const bid = img.dataset.bid;
+      if (builtSet.has(bid)) img.classList.remove('unbuilt');
+      else img.classList.add('unbuilt');
+    });
+    document.querySelectorAll('#tree-panel .bld-node').forEach(node => {
+      const bid = node.dataset.bid;
+      const b = byId[bid];
+      node.classList.remove('built', 'conflict');
+      if (builtSet.has(bid)) node.classList.add('built');
+      else if (b && (b.conflicts || []).some(c => builtSet.has(c))) node.classList.add('conflict');
+    });
+  }
+
+  const CAP_TO_RACE_ID = {
+    "HUMAN": "G000RR0000",
+    "DWARF": "G000RR0001",
+    "HERETIC": "G000RR0002",
+    "UNDEAD": "G000RR0003",
+    "ELF": "G000RR0005"
+  };
+  let activeEditBuilding = null;
+  let activeTargetUid = "";
+  let activeTargetLevel = 1;
+  let activeTargetIsSmall = true;
+  let pendingSoldier = null;
+  let pickerAllRaces = false;
+
+  function toggleBuildingEdit(isEditing) {
+    if (!activeEditBuilding) return;
+    const titleEl = document.getElementById('info-title');
+    const descEl = document.getElementById('info-desc');
+    const editBtn = document.getElementById('info-edit-btn');
+
+    if (isEditing) {
+      editBtn.style.display = 'none';
+      const safeTitle = (activeEditBuilding.title || '').replace(/"/g, '&quot;');
+      titleEl.innerHTML = `<input type="text" id="edit-bld-title" class="edit-input" value="${safeTitle}" placeholder="Название постройки">`;
+      descEl.innerHTML = `
+        <textarea id="edit-bld-desc" class="edit-textarea" placeholder="Описание постройки...">${activeEditBuilding.desc || ''}</textarea>
+        <div class="edit-actions">
+          <button onclick="toggleBuildingEdit(false)">Отмена</button>
+          <button onclick="saveBuildingText()" style="border-color:#2ecc71; color:#2ecc71;">Сохранить</button>
+        </div>
+      `;
+      document.getElementById('edit-bld-title').focus();
+    } else {
+      editBtn.style.display = 'block';
+      const goldTxt = activeEditBuilding.gold > 0 ? ` — ${activeEditBuilding.gold} золота` : '';
+      titleEl.innerText = `${activeEditBuilding.title} (Ур. ${activeEditBuilding.level}${goldTxt})`;
+      descEl.innerText = activeEditBuilding.desc || activeEditBuilding.bid;
+    }
+  }
+
+  async function saveBuildingText() {
+    if (!activeEditBuilding) return;
+    const newTitle = document.getElementById('edit-bld-title').value.trim();
+    const newDesc = document.getElementById('edit-bld-desc').value.trim();
+    if (!newTitle) {
+      await uiAlert("Введите название постройки.");
+      return;
+    }
+    showBusyOverlay("Сохранение названия и описания постройки...");
+    try {
+      const resp = await fetch('/api/edit_building_text', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bid: activeEditBuilding.bid, title: newTitle, desc: newDesc })
+      });
+      const res = await resp.json();
+      if (!res.ok) {
+        await uiAlert("Ошибка: " + res.message);
+        return;
+      }
+      activeEditBuilding.title = newTitle;
+      activeEditBuilding.desc = newDesc;
+      toggleBuildingEdit(false);
+      if (window.parent !== window) window.parent.postMessage('refreshCatalog', '*');
+      window.location.href = `Disciples2_Capitals.html?race=${currentRace}&t=${Date.now()}#${currentRace}`;
+    } catch (e) {
+      await uiAlert("Не удалось сохранить: " + e);
+    } finally {
+      hideBusyOverlay();
+    }
+  }
+
+  function showInfo(b) {
+    activeEditBuilding = b;
+    activeTargetUid = "";
+    document.getElementById('info-edit-btn').style.display = 'block';
+    const goldTxt = b.gold > 0 ? ` — ${b.gold} золота` : '';
+    document.getElementById('info-title').innerText = `${b.title} (Ур. ${b.level}${goldTxt})`;
+    document.getElementById('info-desc').innerText = b.desc || b.bid;
+    const iconEl = document.getElementById('info-icon');
+    if (b.icon) { iconEl.src = b.icon; iconEl.style.display = 'block'; }
+    else { iconEl.style.display = 'none'; }
+
+    const evoRow = document.getElementById('evo-row');
+    const evosList = (Array.isArray(b.evos) && b.evos.length > 0) ? b.evos : (b.evo ? [b.evo] : []);
+    const validEvos = evosList.filter(e => e && e.to_face);
+
+    if (validEvos.length > 0) {
+      evoRow.style.flexDirection = 'column';
+      evoRow.style.gap = '12px';
+      evoRow.innerHTML = validEvos.map((ev, idx) => {
+        const fLvl = ev.from_level || 1;
+        const tLvl = ev.to_level || 1;
+        const isSmallArg = (ev.is_small !== undefined) ? Boolean(ev.is_small) : true;
+        const badgeHtml = idx > 0
+          ? `<div style="width:100%; text-align:center; font-size:0.75em; color:#3498db; text-transform:uppercase; letter-spacing:0.6px; border-top:1px dashed #2d2d3a; padding-top:8px;">Дополнительная ветка #${idx + 1}</div>`
+          : '';
+        if (ev.from_face) {
+          return `${badgeHtml}
+            <div style="display:flex; justify-content:center; align-items:center; gap:22px;">
+              <div class="unit-box editable" title="Заменить базового юнита (${ev.from_name}, Ур. ${fLvl})" onclick="openSoldierPicker('${ev.prev_uid || ''}', '${ev.from_name.replace(/'/g, "\\'")}', ${fLvl}, ${isSmallArg})"><div class="unit-port-wrap"><img src="${ev.from_face}" alt=""></div><span>${ev.from_name} (Ур. ${fLvl})</span></div>
+              <div class="evo-arrow">➔</div>
+              <div class="unit-box editable" title="Заменить юнита (${ev.to_name}, Ур. ${tLvl})" onclick="openSoldierPicker('${ev.to_uid || ''}', '${ev.to_name.replace(/'/g, "\\'")}', ${tLvl}, ${isSmallArg})"><div class="unit-port-wrap"><img src="${ev.to_face}" alt=""></div><span style="color:#f1c40f;">${ev.to_name} (Ур. ${tLvl})</span></div>
+            </div>
+          `;
+        }
+        return `${badgeHtml}
+          <div style="display:flex; justify-content:center; align-items:center; gap:22px;">
+            <div class="unit-box editable" title="Заменить юнита (${ev.to_name}, Ур. ${tLvl})" onclick="openSoldierPicker('${ev.to_uid || ''}', '${ev.to_name.replace(/'/g, "\\'")}', ${tLvl}, ${isSmallArg})"><div class="unit-port-wrap"><img src="${ev.to_face}" alt=""></div><span style="color:#f1c40f;">Найм: ${ev.to_name} (Ур. ${tLvl})</span></div>
+          </div>
+        `;
+      }).join('');
+      evoRow.style.display = 'flex';
+    } else if (b.cat === 3) {
+      evoRow.style.flexDirection = 'row';
+      evoRow.innerHTML = `<button onclick="openSoldierPicker('', '${b.title.replace(/'/g, "\\'")}')" style="border-color:#f1c40f; color:#f1c40f;">+ Назначить солдата в это здание</button>`;
+      evoRow.style.display = 'flex';
+    } else {
+      evoRow.style.display = 'none';
+    }
+    document.getElementById('info-modal').style.display = 'flex';
+  }
+
+  function openSoldierPicker(targetUid = "", labelName = "", targetLevel = 1, targetIsSmall = null) {
+    if (!activeEditBuilding) return;
+    activeTargetUid = targetUid || "";
+    activeTargetLevel = targetLevel || 1;
+    const fallbackSmall = (activeEditBuilding.evo && activeEditBuilding.evo.is_small !== undefined) ? activeEditBuilding.evo.is_small : true;
+    activeTargetIsSmall = (targetIsSmall !== null && targetIsSmall !== undefined) ? Boolean(targetIsSmall) : Boolean(fallbackSmall);
+    pickerAllRaces = false;
+    document.getElementById('btn-picker-scope').innerText = "Только текущая раса";
+    document.getElementById('picker-search').value = "";
+    const reqSmall = activeTargetIsSmall;
+    const sizeText = reqSmall ? "1 клетка" : "2 клетки";
+    document.getElementById('picker-title').innerText = `Замена: ${labelName || activeEditBuilding.title} [Ур. ${activeTargetLevel}, ${sizeText}]`;
+    renderSoldierGrid();
+    document.getElementById('soldier-picker').style.display = 'flex';
+    document.getElementById('picker-search').focus();
+  }
+
+  function closeSoldierPicker() {
+    document.getElementById('soldier-picker').style.display = 'none';
+  }
+
+  function closeLvlWarnModal() {
+    document.getElementById('lvl-warn-modal').style.display = 'none';
+    pendingSoldier = null;
+  }
+
+  function openManualUnitEdit() {
+    if (!activeEditBuilding || !pendingSoldier) return;
+    const msg = {
+      type: 'openUnitForManualEdit',
+      unitId: pendingSoldier.uid,
+      presetName: document.getElementById('clone-unit-name').value.trim() || pendingSoldier.name,
+      presetLevel: activeTargetLevel,
+      capitalContext: {
+        bid: activeEditBuilding.bid,
+        target_uid: activeTargetUid,
+        race: currentRace
+      }
+    };
+    closeLvlWarnModal();
+    closeSoldierPicker();
+    closeInfoModal();
+    if (window.parent !== window) {
+      window.parent.postMessage(msg, '*');
+    }
+  }
+
+  function togglePickerScope() {
+    pickerAllRaces = !pickerAllRaces;
+    document.getElementById('btn-picker-scope').innerText = pickerAllRaces ? "Все расы (солдаты)" : "Только текущая раса";
+    renderSoldierGrid();
+  }
+
+  function renderSoldierGrid() {
+    const grid = document.getElementById('picker-grid');
+    const query = document.getElementById('picker-search').value.trim().toLowerCase();
+    const byRace = DATA._soldiers || {};
+    const raceId = CAP_TO_RACE_ID[currentRace] || "G000RR0000";
+    const reqSmall = Boolean(activeTargetIsSmall);
+
+    const usedSoldierUids = new Set();
+    Object.values(DATA).forEach(rObj => {
+      if (!rObj || !Array.isArray(rObj.buildings)) return;
+      rObj.buildings.forEach(bld => {
+        const listEv = (Array.isArray(bld.evos) && bld.evos.length > 0) ? bld.evos : (bld.evo ? [bld.evo] : []);
+        listEv.forEach(ev => {
+          if (ev && ev.to_uid) usedSoldierUids.add(ev.to_uid.toUpperCase());
+          if (ev && ev.prev_uid) usedSoldierUids.add(ev.prev_uid.toUpperCase());
+        });
+      });
+    });
+    if (activeTargetUid) usedSoldierUids.add(activeTargetUid.toUpperCase());
+
+    let pool = pickerAllRaces ? Object.values(byRace).flat() : (byRace[raceId] || []);
+    pool = pool.filter(s => Boolean(s.is_small) === Boolean(reqSmall) && !usedSoldierUids.has((s.uid || '').toUpperCase()));
+    if (query) {
+      pool = pool.filter(s => s.name.toLowerCase().includes(query) || s.uid.toLowerCase().includes(query));
+    }
+
+    grid.innerHTML = pool.map(s => `
+      <div class="soldier-item" onclick="selectReplacementSoldier('${s.uid}', '${s.name.replace(/'/g, "\\'")}', ${s.level || 1})">
+        <img src="${s.face}" alt="">
+        <div class="s-name">${s.name}</div>
+        <div class="s-meta">Ур. ${s.level} • ${s.uid}</div>
+      </div>
+    `).join('');
+  }
+
+  function selectReplacementSoldier(newUid, newName, srcLevel) {
+    if (!activeEditBuilding) return;
+    pendingSoldier = { uid: newUid, name: newName, level: srcLevel || 1 };
+
+    if (pendingSoldier.level !== activeTargetLevel) {
+      document.getElementById('lvl-warn-desc').innerHTML = `
+        Вы выбрали бойца <b>${newName}</b> (<b>Ур. ${pendingSoldier.level}</b>) для слота ветки <b>Ур. ${activeTargetLevel}</b>.<br><br>
+        Создать нового юнита на его основе и автоматически рассчитать ОЗ, броню, урон и цену под <b>Ур. ${activeTargetLevel}</b> по формуле <code>GDynUpgr</code>?
+      `;
+      document.getElementById('clone-unit-name').value = newName;
+      document.getElementById('btn-confirm-autoclone').innerText = `✨ Создать копию Ур. ${activeTargetLevel} с авто-прокачкой`;
+      document.getElementById('lvl-warn-modal').style.display = 'flex';
+      return;
+    }
+
+    confirmReplacement(false);
+  }
+
+  async function confirmReplacement(autoClone) {
+    if (!activeEditBuilding || !pendingSoldier) return;
+    const bid = activeEditBuilding.bid;
+    const customName = autoClone ? document.getElementById('clone-unit-name').value.trim() : "";
+    const payload = {
+      bid: bid,
+      target_uid: activeTargetUid,
+      new_uid: pendingSoldier.uid,
+      auto_clone: autoClone,
+      target_level: activeTargetLevel,
+      custom_name: customName
+    };
+    closeLvlWarnModal();
+    showBusyOverlay(autoClone ? "Клонирование юнита и обновление ветки столицы..." : "Обновление ветки строительства столицы...");
+
+    try {
+      const resp = await fetch('/api/change_building_unit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const res = await resp.json();
+      if (!res.ok) {
+        await uiAlert("Ошибка: " + res.message);
+        return;
+      }
+      if (window.parent !== window) window.parent.postMessage('refreshCatalog', '*');
+      window.location.href = `Disciples2_Capitals.html?race=${currentRace}&t=${Date.now()}#${currentRace}`;
+    } catch (e) {
+      await uiAlert("Не удалось связаться с сервером: " + e);
+    } finally {
+      hideBusyOverlay();
+    }
+  }
+
+  function closeInfoModal() {
+    document.getElementById('info-modal').style.display = 'none';
+  }
+
+  function showRace(race, btn) {
+    currentRace = race;
+    if (btn) {
+      document.querySelectorAll('.top-bar button').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+    }
+    const stage = document.getElementById('stage');
+    stage.innerHTML = '';
+    const raceData = DATA[race] || { layers: [], buildings: [] };
+    builtSet = new Set();
+
+    raceData.layers.forEach(item => {
+      const img = document.createElement('img');
+      img.src = item.src;
+      img.className = 'layer' + (item.bid ? ' building' : '');
+      img.style.left = item.x + 'px';
+      img.style.top = item.y + 'px';
+      img.style.zIndex = item.z;
+      if (item.is_overlay) {
+        img.style.mixBlendMode = 'screen';
+        img.style.pointerEvents = 'none';
+      }
+      if (!item.bid) {
+        img.style.pointerEvents = 'none';
+      } else {
+        img.dataset.bid = item.bid;
+        const meta = raceData.buildings.find(b => b.bid === item.bid) || item;
+        img.onclick = () => toggleBuilding(item.bid);
+        img.oncontextmenu = (e) => { e.preventDefault(); showInfo(meta); };
+      }
+      stage.appendChild(img);
+    });
+
+    const tree = document.getElementById('tree-panel');
+    tree.innerHTML = '';
+    const groups = {};
+    raceData.buildings.forEach(b => {
+      const gk = getBranchKey(b);
+      if (!groups[gk]) groups[gk] = [];
+      groups[gk].push(b);
+    });
+
+    ["0", "1", "2", "3", "4", "SPECIAL"].forEach(gk => {
+      if (!groups[gk]) return;
+      const row = document.createElement('div');
+      row.className = 'branch-row';
+      row.innerHTML = `<div class="branch-title">${BRANCH_LABELS[gk] || 'Ветка'}</div>`;
+      const listDiv = document.createElement('div');
+      listDiv.className = 'nodes-list';
+
+      groups[gk].forEach(b => {
+        const node = document.createElement('div');
+        node.className = 'bld-node';
+        node.dataset.bid = b.bid;
+        node.innerHTML = `<span class="lv-badge">${b.level}</span>${b.icon ? `<img src="${b.icon}" alt="">` : ''}<div class="node-name">${b.title}</div>`;
+        node.onclick = () => toggleBuilding(b.bid);
+        node.oncontextmenu = (e) => { e.preventDefault(); showInfo(b); };
+        listDiv.appendChild(node);
+      });
+
+      row.appendChild(listDiv);
+      tree.appendChild(row);
+    });
+    renderRaceLeadersBar(raceData);
+    syncVisuals();
+  }
+
+  let activeLeaderSlot = null;
+  let pendingNewLeader = null;
+  let leaderPickerAllRaces = false;
+
+  function renderRaceLeadersBar(raceData) {
+    const grid = document.getElementById('race-leaders-grid');
+    if (!grid) return;
+    const leaders = raceData.leaders || [];
+    grid.innerHTML = leaders.map(ldr => `
+      <div class="leader-slot-card" onclick="openLeaderPicker('${ldr.race_id}', '${ldr.field}', '${ldr.uid}', '${(ldr.name || '').replace(/'/g, "\\'")}')" title="Заменить лидера в слоте ${ldr.slot} (${ldr.field})">
+        ${ldr.face ? `<img src="${ldr.face}" alt="">` : ''}
+        <div class="leader-slot-info">
+          <div class="leader-slot-name">${ldr.name}</div>
+          <div class="leader-slot-uid">${ldr.uid}</div>
+        </div>
+      </div>
+    `).join('');
+
+    const guardBox = document.getElementById('race-guardian-slot');
+    if (guardBox) {
+      const g = raceData.guardian;
+      if (g && g.uid) {
+        guardBox.innerHTML = `
+          <div class="leader-slot-card" style="border-color: rgba(231, 76, 60, 0.55); background: rgba(231, 76, 60, 0.08);" onclick="openLeaderPicker('${g.race_id}', 'GUARDIAN', '${g.uid}', '${(g.name || '').replace(/'/g, "\\'")}')" title="Заменить Стража столицы (GUARDIAN)">
+            ${g.face ? `<img src="${g.face}" alt="" style="border-color:#e74c3c;">` : ''}
+            <div class="leader-slot-info">
+              <div class="leader-slot-name" style="color:#ff7675;">🛡 Страж столицы: ${g.name}</div>
+              <div class="leader-slot-uid">${g.uid} • Ур. ${g.level || 1}</div>
+            </div>
+          </div>
+        `;
+      } else {
+        guardBox.innerHTML = '';
+      }
+    }
+  }
+
+  function openLeaderPicker(raceId, field, oldUid, oldName) {
+    activeLeaderSlot = { raceId, field, oldUid, oldName };
+    leaderPickerAllRaces = false;
+    const isGuard = (field === 'GUARDIAN');
+    document.getElementById('btn-leader-scope').innerText = "Только текущая раса";
+    document.getElementById('leader-picker-search').value = "";
+    document.getElementById('leader-picker-title').innerText = isGuard
+      ? `Замена Стража столицы: ${oldName} (GUARDIAN)`
+      : `Замена лидера: ${oldName} (${field})`;
+    renderLeaderPickerGrid();
+    document.getElementById('leader-picker-modal').style.display = 'flex';
+    document.getElementById('leader-picker-search').focus();
+  }
+
+  function closeLeaderPicker() {
+    document.getElementById('leader-picker-modal').style.display = 'none';
+  }
+
+  function toggleLeaderPickerScope() {
+    leaderPickerAllRaces = !leaderPickerAllRaces;
+    const isGuard = Boolean(activeLeaderSlot && activeLeaderSlot.field === 'GUARDIAN');
+    document.getElementById('btn-leader-scope').innerText = leaderPickerAllRaces
+      ? (isGuard ? "Все расы (бойцы)" : "Все расы (лидеры)")
+      : "Только текущая раса";
+    renderLeaderPickerGrid();
+  }
+
+  function renderLeaderPickerGrid() {
+    const grid = document.getElementById('leader-picker-grid');
+    const q = document.getElementById('leader-picker-search').value.trim().toLowerCase();
+    const curRaceId = CAP_TO_RACE_ID[currentRace] || "G000RR0000";
+    const isGuard = Boolean(activeLeaderSlot && activeLeaderSlot.field === 'GUARDIAN');
+
+    if (isGuard) {
+      const byRace = DATA._soldiers || {};
+      let pool = leaderPickerAllRaces ? Object.values(byRace).flat() : (byRace[curRaceId] || []);
+      if (q) {
+        pool = pool.filter(s => s.name.toLowerCase().includes(q) || s.uid.toLowerCase().includes(q));
+      }
+      grid.innerHTML = pool.map(s => `
+        <div class="soldier-item" onclick="promptConfirmRaceLeader('${s.uid}', '${s.name.replace(/'/g, "\\'")}')">
+          <img src="${s.face}" alt="">
+          <div class="s-name">${s.name}</div>
+          <div class="s-meta">Ур. ${s.level} • ${s.uid}</div>
+        </div>
+      `).join('');
+      return;
+    }
+
+    const usedLeaderUids = new Set();
+    Object.values(DATA).forEach(rObj => {
+      if (!rObj || !Array.isArray(rObj.leaders)) return;
+      rObj.leaders.forEach(ldr => {
+        if (ldr && ldr.uid) usedLeaderUids.add(ldr.uid.toUpperCase());
+      });
+    });
+
+    let pool = [...(DATA._leaders || [])].filter(l => !usedLeaderUids.has((l.uid || '').toUpperCase()));
+    if (!leaderPickerAllRaces) {
+      pool = pool.filter(l => l.race === curRaceId);
+    }
+    if (q) {
+      pool = pool.filter(l => l.name.toLowerCase().includes(q) || l.uid.toLowerCase().includes(q));
+    }
+    grid.innerHTML = pool.map(l => `
+      <div class="soldier-item" onclick="promptConfirmRaceLeader('${l.uid}', '${l.name.replace(/'/g, "\\'")}')">
+        <img src="${l.face}" alt="">
+        <div class="s-name">${l.name}</div>
+        <div class="s-meta">Ур. ${l.level} • ${l.uid}</div>
+      </div>
+    `).join('');
+  }
+
+  function promptConfirmRaceLeader(newUid, newName) {
+    if (!activeLeaderSlot) return;
+    pendingNewLeader = { uid: newUid, name: newName };
+    const isGuard = (activeLeaderSlot.field === 'GUARDIAN');
+    document.querySelector('#leader-confirm-modal .lvl-warn-title').innerText = isGuard
+      ? '🛡 Подтверждение замены Стража столицы'
+      : '👑 Подтверждение замены лидера столицы';
+    document.getElementById('leader-confirm-desc').innerHTML = isGuard
+      ? `Заменить Стража столицы <b>${activeLeaderSlot.oldName}</b> (${activeLeaderSlot.oldUid}) на <b>${newName}</b> (${newUid})?<br><br>Новому стражу автоматически пропишется категория <code>UNIT_CAT = 8</code> и ветка <code>BRANCH = 5</code>.<br><br><span style="color:#f39c12; font-size:0.88em;">⚠ Обратите внимание: замена слота <code>GUARDIAN</code> в <code>GRace.dbf</code> работает только на <b>новых</b> и случайных картах. В уже готовых сценариях и кампаниях ID стража зашит внутрь файла карты (там сработает только прямое редактирование старого стража <b>${activeLeaderSlot.oldUid}</b>).</span>`
+      : `Заменить лидера <b>${activeLeaderSlot.oldName}</b> (${activeLeaderSlot.oldUid}) на <b>${newName}</b> (${newUid})?<br><br>Способности лидера столицы (знание артефактов, жезлов, походное снаряжение) в <code>GLabi.dbf</code> будут унаследованы новым лидером.`;
+    const chk = document.getElementById('chk-clone-race-leader');
+    chk.checked = isGuard;
+    document.getElementById('leader-clone-name-box').style.display = isGuard ? 'flex' : 'none';
+    document.getElementById('leader-clone-name').value = newName;
+    document.getElementById('leader-confirm-modal').style.display = 'flex';
+  }
+
+  function closeLeaderConfirmModal() {
+    document.getElementById('leader-confirm-modal').style.display = 'none';
+  }
+
+  async function submitRaceLeaderChange() {
+    if (!activeLeaderSlot || !pendingNewLeader) return;
+    const autoClone = Boolean(document.getElementById('chk-clone-race-leader').checked);
+    const customName = autoClone ? document.getElementById('leader-clone-name').value.trim() : "";
+    const payload = {
+      race_id: activeLeaderSlot.raceId,
+      field: activeLeaderSlot.field,
+      old_uid: activeLeaderSlot.oldUid,
+      new_uid: pendingNewLeader.uid,
+      auto_clone: autoClone,
+      custom_name: customName
+    };
+    closeLeaderConfirmModal();
+    closeLeaderPicker();
+    const isGuard = (activeLeaderSlot.field === 'GUARDIAN');
+    const apiEndpoint = isGuard ? '/api/change_race_guardian' : '/api/change_race_leader';
+    showBusyOverlay(isGuard
+      ? (autoClone ? "Клонирование и назначение Стража столицы..." : "Замена Стража столицы (GRace + Gunits)...")
+      : (autoClone ? "Клонирование лидера и перенос способностей (GLabi)..." : "Замена лидера столицы (GRace + GLabi)...")
+    );
+
+    try {
+      const resp = await fetch(apiEndpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const res = await resp.json();
+      if (!res.ok) {
+        await uiAlert("Ошибка: " + res.message);
+        return;
+      }
+      if (window.parent !== window) window.parent.postMessage('refreshCatalog', '*');
+      window.location.href = `Disciples2_Capitals.html?race=${currentRace}&t=${Date.now()}#${currentRace}`;
+    } catch (e) {
+      await uiAlert("Не удалось связаться с сервером: " + e);
+    } finally {
+      hideBusyOverlay();
+    }
+  }
+  
+    const raceBtns = {'HUMAN': 0, 'DWARF': 1, 'HERETIC': 2, 'UNDEAD': 3, 'ELF': 4};
+    let capitalsLoaded = false;
+    function selectInitialRace(r) {
+        const key = raceBtns.hasOwnProperty(r) ? r : 'HUMAN';
+        currentRace = key;
+        const btns = document.querySelectorAll('.top-bar button');
+        if (capitalsLoaded) {
+            showRace(key, btns[raceBtns[key]]);
+        }
+    }
+    (async function initCapitalsOnTheFly() {
+        try {
+            const resp = await fetch('/api/capitals_meta?t=' + Date.now());
+            if (!resp.ok) throw new Error('HTTP ' + resp.status);
+            DATA = await resp.json();
+            capitalsLoaded = true;
+            const urlRace = new URLSearchParams(window.location.search).get('race') || (window.location.hash || '').replace('#', '') || currentRace;
+            selectInitialRace(urlRace);
+        } catch (err) {
+            console.error("Ошибка загрузки столиц на лету:", err);
+            document.getElementById('tree-panel').innerHTML = `<div style="color:#ff7675; padding:15px;">Ошибка загрузки столиц: ${err.message}</div>`;
+        }
+    })();
+    window.addEventListener('message', (e) => {
+        if (e.data && e.data.type === 'setCapitalRace') selectInitialRace(e.data.race);
+    });
+    window.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+            const picker = document.getElementById('soldier-picker');
+            if (picker && picker.style.display === 'flex') {
+                closeSoldierPicker();
+                return;
+            }
+            const modal = document.getElementById('info-modal');
+            if (modal && modal.style.display === 'flex') {
+                closeInfoModal();
+                return;
+            }
+            if (window.parent !== window) window.parent.postMessage('closeCapitalModal', '*');
+        }
+    });
+    
+document.addEventListener('contextmenu', (e) => {
+        const tag = e.target ? e.target.tagName : '';
+        if (tag !== 'INPUT' && tag !== 'TEXTAREA') {
+            e.preventDefault();
+        }
+    });
+</script>
+
+  <div class="busy-overlay" id="busy-overlay">
+    <div class="busy-box">
+      <div class="busy-header">
+        <div class="busy-spinner"></div>
+        <span id="busy-title">Выполнение операции...</span>
+      </div>
+      <div class="busy-console" id="busy-console">Подготовка...</div>
+    </div>
+  </div>
+
+  <div class="lvl-warn-overlay" id="custom-dialog-modal" style="z-index: 100010;">
+    <div class="lvl-warn-card" id="custom-dialog-box" style="width: 450px; border-color: #f1c40f;">
+      <div class="lvl-warn-title" id="custom-dialog-title" style="color: #f1c40f;">Уведомление</div>
+      <div class="lvl-warn-text" id="custom-dialog-msg" style="white-space: pre-line;"></div>
+      <div class="lvl-warn-btns" id="custom-dialog-btns" style="flex-direction: row;"></div>
+    </div>
+  </div>
+</body>
+</html>

@@ -45,6 +45,40 @@ def _clean_d2_formatting(raw: str) -> str:
     return s.strip()
 
 
+def _get_dbf_field_names(dbf_path: str) -> list[str]:
+    tbl = dbf.Table(dbf_path, codepage="cp866")
+    tbl.open(mode=dbf.READ_ONLY)
+    try:
+        return list(tbl.field_names)
+    finally:
+        tbl.close()
+
+
+def _detect_modif_slot_columns(field_names) -> list[str]:
+    """Находит колонки слотов модификаторов в GUmodif.dbf в порядке их следования."""
+    names = [str(f).strip() for f in (field_names or []) if str(f).strip()]
+    upper_map = {n.upper(): n for n in names}
+
+    for prefix in ("MODIF_", "MODIF", "MOD_", "MOD"):
+        matched = []
+        for idx in range(1, 25):
+            key = f"{prefix}{idx}"
+            if key in upper_map:
+                matched.append((idx, upper_map[key]))
+        if matched:
+            matched.sort(key=lambda item: item[0])
+            return [col for _, col in matched]
+
+    fallback = []
+    for n in names:
+        nu = n.upper()
+        if nu in ("UNIT_ID", "ID", "RACE_ID"):
+            continue
+        if "MODIF" in nu or nu.startswith("MOD"):
+            fallback.append(n)
+    return fallback
+
+
 def get_unit_modif_registry(dbf_dir: str):
     """Читает реестр модификаторов из Gmodif.dbf + GmodifL.dbf + Tglobal/TApp, если есть GUmodif.dbf."""
     gumodif_path = _find_file_ci(dbf_dir, "GUmodif.dbf")
@@ -80,6 +114,7 @@ def get_unit_modif_registry(dbf_dir: str):
             if mid:
                 gmodifl_by_id.setdefault(mid, []).append(r)
 
+    gumodif_slot_cols = _detect_modif_slot_columns(_get_dbf_field_names(gumodif_path))
     gumodif_rows = load_dbf_data(gumodif_path)
     used_in_units = set()
     unit_slots = {}
@@ -88,14 +123,17 @@ def get_unit_modif_registry(dbf_dir: str):
         if not uid:
             continue
         slots = []
-        for idx in range(1, 7):
-            m_val = clean_id(r.get(f"MODIF_{idx}")).upper()
+        for col_name in gumodif_slot_cols:
+            m_val = clean_id(r.get(col_name)).upper()
             if m_val and m_val != "G000000000":
                 slots.append(m_val)
                 used_in_units.add(m_val)
             else:
                 slots.append("")
-        unit_slots[uid] = slots
+        while len(slots) < 6:
+            slots.append("")
+        unit_slots[uid] = slots[:6]
+
     modifs = {}
     gmodif_path = _find_file_ci(dbf_dir, "Gmodif.dbf")
     if gmodif_path and os.path.exists(gmodif_path):
@@ -126,7 +164,6 @@ def get_unit_modif_registry(dbf_dir: str):
             if not desc_text:
                 desc_text = mid
 
-            # Показываем модификаторы юнитов/лидеров (SOURCE in 0,1,2,4) или уже использованные в GUmodif
             is_unit_relevant = (src in (0, 1, 2, 4)) or (mid in used_in_units)
             if not is_unit_relevant:
                 continue
@@ -149,7 +186,6 @@ def get_unit_modif_registry(dbf_dir: str):
                 "in_units": True,
             }
 
-    # Сортируем: сначала модификаторы, встречающиеся у юнитов, затем остальные по описанию
     sorted_items = sorted(
         modifs.values(),
         key=lambda x: (0 if x["in_units"] else 1, x["desc"].lower(), x["id"]),
@@ -165,47 +201,48 @@ def get_unit_modif_registry(dbf_dir: str):
 
 
 def save_unit_modifs(dbf_dir: str, unit_uid: str, slots_list: list):
-    """Сохраняет 6 слотов модификаторов юнита в GUmodif.dbf (или удаляет запись, если все слоты пустые)."""
+    """Сохраняет слоты модификаторов юнита в GUmodif.dbf под фактическую схему таблицы."""
     gumodif_path = _find_file_ci(dbf_dir, "GUmodif.dbf")
     if not gumodif_path or not os.path.exists(gumodif_path):
         return
 
     u_low = unit_uid.strip().lower()
+    raw_slots = slots_list if isinstance(slots_list, list) else []
     cleaned_slots = []
-    for i in range(6):
-        val = ""
-        if isinstance(slots_list, list) and i < len(slots_list):
-            val = clean_id(slots_list.at(i) if hasattr(slots_list, "at") else next(iter(slots_list[i:i+1]), "")).lower()
+    for val_raw in raw_slots:
+        val = clean_id(val_raw).lower()
         cleaned_slots.append(val if (val and val != "g000000000") else "")
 
     has_any = any(bool(s) for s in cleaned_slots)
 
     tbl = dbf.Table(gumodif_path, codepage="cp866")
     tbl.open(mode=dbf.READ_WRITE)
-    target_rec = None
-    for rec in tbl:
-        if str(rec["UNIT_ID"]).strip().lower() == u_low:
-            target_rec = rec
-            break
+    try:
+        slot_cols = _detect_modif_slot_columns(tbl.field_names)
+        unit_id_col = next((f for f in tbl.field_names if f.strip().upper() == "UNIT_ID"), "UNIT_ID")
 
-    if not has_any:
-        if target_rec is not None:
-            dbf.delete(target_rec)
-            tbl.pack()
-    else:
-        row_data = {
-            "MODIF_1": cleaned_slots[0],
-            "MODIF_2": cleaned_slots[1],
-            "MODIF_3": cleaned_slots[2],
-            "MODIF_4": cleaned_slots[3],
-            "MODIF_5": cleaned_slots[4],
-            "MODIF_6": cleaned_slots[5],
-        }
-        if target_rec is not None:
-            dbf.write(target_rec, **row_data)
+        target_rec = None
+        for rec in tbl:
+            if str(rec[unit_id_col]).strip().lower() == u_low:
+                target_rec = rec
+                break
+
+        if not has_any:
+            if target_rec is not None:
+                dbf.delete(target_rec)
+                tbl.pack()
         else:
-            row_data["UNIT_ID"] = u_low
-            tbl.append(row_data)
+            row_data = {}
+            for idx, col_name in enumerate(slot_cols):
+                row_data[col_name] = cleaned_slots[idx] if idx < len(cleaned_slots) else ""
 
-    tbl.close()
+            if target_rec is not None:
+                dbf.write(target_rec, **row_data)
+            else:
+                new_rec = {unit_id_col: u_low}
+                new_rec.update(row_data)
+                tbl.append(new_rec)
+    finally:
+        tbl.close()
+
     root_cfg.ensure_dbf_integrity(gumodif_path)

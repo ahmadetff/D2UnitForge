@@ -72,6 +72,17 @@ class MqdbBase:
             pos = data_start + real_size
 
     def rebuild_index_and_header(self):
+        if REC_INDEX_ID in self.active_records:
+            act_cnt = sum(1 for r in self.record_list if r['is_not_deleted'] == 1 and r['id'] != REC_INDEX_ID)
+            del_cnt = sum(1 for r in self.record_list if r['is_not_deleted'] != 1)
+            needed_size = 20 + act_cnt * 16 + 4 + del_cnt * 16
+            table_cap = max(1024, ((needed_size + 1023) // 1024) * 1024)
+            rec0 = self.active_records[REC_INDEX_ID]
+            if rec0['size'] != table_cap:
+                rec0['raw_block'] = bytearray(table_cap)
+                rec0['real_size'] = table_cap
+                rec0['size'] = table_cap
+
         pos = 28
         rec0_offset = 0
         active_entries = []
@@ -98,12 +109,6 @@ class MqdbBase:
 
         rec0 = self.active_records[REC_INDEX_ID]
         table_cap = rec0['size']
-        needed_size = 20 + len(active_entries) * 16 + 4 + len(deleted_entries) * 16
-        if needed_size > table_cap:
-            table_cap = ((needed_size + 4095) // 4096) * 4096
-            rec0['raw_block'] = bytearray(table_cap)
-            rec0['real_size'] = table_cap
-            rec0['size'] = table_cap
 
         buf = bytearray(b'\xcd' * table_cap)
         struct.pack_into('<iiiii', buf, 0, len(active_entries) + 1, 0, table_cap, table_cap, rec0_offset)
@@ -153,6 +158,19 @@ class BattleWdtHandler(MqdbBase):
             self.files[fname.upper()] = rec_id
             off += 260
 
+    @staticmethod
+    def _decode_raw_uid(raw_uid: int) -> str:
+        mod_num = (raw_uid >> 24) & 0xFF
+        return f"G{mod_num:03d}UU{raw_uid & 0xFFFF:04X}"
+
+    def _encode_raw_uid(self, uid_str: str) -> int:
+        u = uid_str.strip().upper()
+        mod_num = int(u[1:4]) if (len(u) >= 4 and u.startswith("G") and u[1:4].isdigit()) else 0
+        hex_tail = u[6:] if len(u) > 6 else u[-4:]
+        hex_part = int(hex_tail, 16) if all(c in "0123456789ABCDEF" for c in hex_tail) else 0
+        base_type = (self.unit_prefix_mask & 0x00FF0000) or 0x00060000
+        return ((mod_num & 0xFF) << 24) | base_type | (hex_part & 0xFFFF)
+
     def _parse_sndinfo(self):
         rec = self.active_records[self.files["SNDINFO.DAT"]]
         data = bytes(rec['raw_block'][:rec['size']])
@@ -160,8 +178,8 @@ class BattleWdtHandler(MqdbBase):
         off = 4
         for _ in range(count):
             raw_uid = read_i32(data, off)
-            self.unit_prefix_mask = raw_uid & 0xFFFF0000
-            uid_str = f"G000UU{raw_uid & 0xFFFF:04X}"
+            self.unit_prefix_mask = raw_uid & 0x00FF0000
+            uid_str = self._decode_raw_uid(raw_uid)
             b_atk, e_atk = struct.unpack_from('<ii', data, off + 40)
             b_hit, e_hit = struct.unpack_from('<ii', data, off + 84)
             self.units[uid_str] = {
@@ -211,9 +229,7 @@ class BattleWdtHandler(MqdbBase):
             if all(merged[k] for k in ('attack_list', 'hit1_list', 'hit2_list', 'damaged_list', 'walk_list')):
                 break
 
-        hex_tail = t_uid[6:] if len(t_uid) > 6 else t_uid[-4:]
-        hex_part = int(hex_tail, 16) if all(c in "0123456789ABCDEF" for c in hex_tail) else 0
-        raw_id = self.units[t_uid]['raw_id'] if t_uid in self.units else (self.unit_prefix_mask | (hex_part & 0xFFFF))
+        raw_id = self.units[t_uid]['raw_id'] if t_uid in self.units else self._encode_raw_uid(t_uid)
         self.units[t_uid] = {'raw_id': raw_id, **merged}
         return True
 
@@ -358,10 +374,19 @@ class GraphicsFfHandler(MqdbBase):
                 return fid
         return None
 
+    def _all_mod_prefixes(self) -> list[str]:
+        prefs = ["G000"]
+        for name in self.files:
+            if len(name) >= 6 and name.startswith("G") and name[1:4].isdigit() and name[4:6] == "UU":
+                gp = name[:4]
+                if gp not in prefs:
+                    prefs.append(gp)
+        return prefs
+
     def _resolve_donor_prefix(self, d_pref: str) -> str:
         cands = [d_pref]
-        if d_pref[:4] in ("G000", "G001", "G002", "G003"):
-            for gp in ("G000", "G001", "G002", "G003"):
+        if len(d_pref) >= 4 and d_pref.startswith("G") and d_pref[1:4].isdigit():
+            for gp in self._all_mod_prefixes():
                 cp = gp + d_pref[4:]
                 if cp not in cands:
                     cands.append(cp)
@@ -418,8 +443,9 @@ class GraphicsFfHandler(MqdbBase):
         anims_id = self._find_system_file("ANIMS.OPT")
         if idx_id and anims_id:
             pref_pairs = [(d_pref, t_pref)]
-            if d_pref[:4] in ("G000", "G001", "G002", "G003") and t_pref[:4] in ("G000", "G001", "G002", "G003"):
-                for gp in ("G000", "G001", "G002", "G003"):
+            if (len(d_pref) >= 4 and d_pref.startswith("G") and d_pref[1:4].isdigit()
+                    and len(t_pref) >= 4 and t_pref.startswith("G") and t_pref[1:4].isdigit()):
+                for gp in self._all_mod_prefixes():
                     pair = (gp + d_pref[4:], gp + t_pref[4:])
                     if pair not in pref_pairs:
                         pref_pairs.append(pair)
@@ -433,14 +459,9 @@ class GraphicsFfHandler(MqdbBase):
         ev_idx_id = self._find_system_file("INDEX.OPT")
         ev_img_id = self._find_system_file("IMAGES.OPT")
         if ev_idx_id and ev_img_id:
-            real_d_pref = self._resolve_donor_prefix(d_pref)
-            cloned_map = self._duplicate_file_records(real_d_pref, t_pref)
-            new_png_fid = next((fid for fname, fid in cloned_map.items() if fname.endswith(".PNG")), None)
-            if new_png_fid is None:
-                return 0
-            return self._clone_events_ff(real_d_pref, t_pref, ev_idx_id, ev_img_id, new_png_fid)
+            return self._clone_events_ff(d_pref.upper(), t_pref.upper(), ev_idx_id, ev_img_id, None)
 
-        # 3. Обычные портреты (Faces.ff) — тоже создаем физические копии блоков
+        # 3. Обычные портреты (Faces.ff) — создаем физические копии блоков под t_pref
         cloned_map = self._duplicate_file_records(d_pref, t_pref)
         return len(cloned_map)
 
@@ -451,8 +472,9 @@ class GraphicsFfHandler(MqdbBase):
         anims_buf = bytearray(anims_rec['raw_block'][:anims_rec['size']])
 
         pref_pairs = [(d_pref, t_pref)]
-        if d_pref[:4] in ("G000", "G001", "G002", "G003") and t_pref[:4] in ("G000", "G001", "G002", "G003"):
-            for gp in ("G000", "G001", "G002", "G003"):
+        if (len(d_pref) >= 4 and d_pref.startswith("G") and d_pref[1:4].isdigit()
+                and len(t_pref) >= 4 and t_pref.startswith("G") and t_pref[1:4].isdigit()):
+            for gp in self._all_mod_prefixes():
                 pair = (gp + d_pref[4:], gp + t_pref[4:])
                 if pair not in pref_pairs:
                     pref_pairs.append(pair)
@@ -512,8 +534,8 @@ class GraphicsFfHandler(MqdbBase):
         anims_rec['real_size'] = len(anims_buf)
         return len(donor_items)
 
-    def _clone_events_ff(self, d_pref: str, t_pref: str, idx_id: int, img_id: int, new_png_fid: int) -> int:
-        """Вставляет портрет нового юнита с его собственным уникальным FID без сдвига старых записей."""
+    def _clone_events_ff(self, d_pref: str, t_pref: str, idx_id: int, img_id: int, new_png_fid: int | None = None) -> int:
+        """Клонирует PNG-лист с уникальным FID и собирает дескриптор в -IMAGES.OPT без сдвига координат."""
         idx_rec = self.active_records[idx_id]
         img_rec = self.active_records[img_id]
         idx_data = bytes(idx_rec['raw_block'][:idx_rec['size']])
@@ -543,61 +565,78 @@ class GraphicsFfHandler(MqdbBase):
                 'a': a, 'b': b, 'c': c
             })
 
-        donor_bytes_up = d_pref.upper().encode('ascii') + b'\x00'
-        donor_bytes_low = d_pref.lower().encode('ascii') + b'\x00'
-        pos_in_img = img_buf.find(donor_bytes_up)
-        if pos_in_img == -1:
-            pos_in_img = img_buf.find(donor_bytes_low)
-        donor_rec = next((r for r in records if r['name'] == d_pref.upper()), None)
-
-        if pos_in_img == -1 or not donor_rec:
+        if not records:
             return 0
 
-        desc_len = donor_rec['b']
-        desc_start = pos_in_img - 1039
-        desc_target = bytearray(img_buf[desc_start : desc_start + desc_len])
+        for i, r in enumerate(records):
+            r['own_fid'] = first_fid if i == 0 else records[i - 1]['c']
 
-        target_bytes = t_pref.encode('ascii') + b'\x00'
-        desc_target[1039 : 1039 + len(target_bytes)] = target_bytes
+        d_uid = d_pref.upper()
+        t_uid = t_pref.upper()
+        donor_rec = next((r for r in records if r['name'] == d_uid), None)
+        if not donor_rec and len(d_uid) >= 10:
+            tail = d_uid[4:]
+            donor_rec = next((r for r in records if len(r['name']) >= 10 and r['name'][4:] == tail), None)
+        if not donor_rec:
+            return 0
+
+        donor_png_fid = donor_rec['own_fid']
+        src_png_rec = self.all_records.get(donor_png_fid)
+        if not src_png_rec:
+            return 0
+
+        png_name = f"{t_uid}.PNG"
+        if png_name in self.files and self.files[png_name] != donor_png_fid:
+            target_fid = self.files[png_name]
+        else:
+            target_fid = max(self.all_records.keys()) + 1
+
+        raw_png = bytes(src_png_rec['raw_block'][:src_png_rec['size']])
+        new_png_rec = {
+            'unk1': 0, 'id': target_fid, 'size': len(raw_png), 'real_size': len(raw_png),
+            'is_not_deleted': 1, 'magic': 0, 'raw_block': bytearray(raw_png)
+        }
+        if target_fid in self.active_records:
+            self.record_list.remove(self.active_records[target_fid])
+        self.record_list.append(new_png_rec)
+        self.active_records[target_fid] = new_png_rec
+        self.all_records[target_fid] = new_png_rec
+        self.files[png_name] = target_fid
+
+        d_a, d_b = donor_rec['a'], donor_rec['b']
+        desc_src = bytes(img_buf[d_a : d_a + d_b])
+        old_name_end = desc_src.find(b'\x00', 1039)
+        if old_name_end != -1 and old_name_end - 1039 <= 60:
+            desc_new = desc_src[:1039] + t_uid.encode('ascii') + b'\x00' + desc_src[old_name_end + 1:]
+        else:
+            desc_new = desc_src
 
         new_a = len(img_buf)
-        img_buf.extend(desc_target)
+        new_b = len(desc_new)
+        img_buf.extend(desc_new)
 
-        existing_idx = next((i for i, r in enumerate(records) if r['name'] == t_pref), None)
-        if existing_idx is not None:
-            if existing_idx == 0:
-                return 0
-            records[existing_idx - 1]['c'] = new_png_fid
-            records[existing_idx]['a'] = new_a
-            records[existing_idx]['b'] = desc_len
+        existing_rec = next((r for r in records if r['name'] == t_uid), None)
+        if existing_rec:
+            existing_rec['a'] = new_a
+            existing_rec['b'] = new_b
+            existing_rec['own_fid'] = target_fid
         else:
-            t_raw = t_pref.encode('ascii')
-            insert_idx = len(records)
-            for i, r in enumerate(records):
-                if r['raw_name'].upper() > t_raw:
-                    insert_idx = i
-                    break
-
-            if insert_idx == 0:
-                return 0
-
-            prev_rec = records[insert_idx - 1]
-            old_c = prev_rec['c']
-            prev_rec['c'] = new_png_fid
-
-            records.insert(insert_idx, {
-                'name': t_pref,
-                'raw_name': t_raw,
+            records.append({
+                'name': t_uid,
+                'raw_name': t_uid.encode('ascii'),
                 'a': new_a,
-                'b': desc_len,
-                'c': old_c
+                'b': new_b,
+                'c': None,
+                'own_fid': target_fid,
             })
 
-        new_idx = bytearray(struct.pack('<II', len(records), first_fid))
+        records.sort(key=lambda x: x['raw_name'].upper())
+        head_rec = next(iter(records))
+        new_idx = bytearray(struct.pack('<II', len(records), head_rec['own_fid']))
         for i, r in enumerate(records):
             new_idx += r['raw_name'] + b'\x00'
             if i < len(records) - 1:
-                new_idx += struct.pack('<III', r['a'], r['b'], r['c'])
+                new_idx += struct.pack('<III', r['a'], r['b'], records[i + 1]['own_fid'])
             else:
                 new_idx += struct.pack('<II', r['a'], r['b'])
 
@@ -610,7 +649,11 @@ class GraphicsFfHandler(MqdbBase):
         img_rec['real_size'] = len(img_buf)
         return 1
 
+    def _sort_events_index_if_present(self):
+        return
+
     def save(self, out_path: Path):
+        self._sort_events_index_if_present()
         sorted_files = sorted(self.files.items(), key=itemgetter(0))
         fl_buf = bytearray(struct.pack('<I', len(sorted_files)))
         for name, fid in sorted_files:
@@ -633,34 +676,34 @@ def clone_unit_everywhere(game_dir: str, clones: list[dict]):
     """Накопительно добавляет новых юнитов в текущие архивы игры без потери ранее созданных."""
     root = Path(game_dir)
 
-    # 1. Sounds\Battle.wdt
+    # 1. Sounds\Battle.wdt (только если передан sound)
+    wdt_items = [it for it in clones if it.get("sound")]
     wdt_path = root / "Sounds" / "Battle.wdt"
-    if wdt_path.exists():
+    if wdt_items and wdt_path.exists():
         ensure_backup(wdt_path)
         wdt = BattleWdtHandler(wdt_path)
-        for item in clones:
-            d_id = item.get("sound")
+        for item in wdt_items:
+            d_id = item["sound"]
             t_id = item["target"]
             fb_list = item.get("sound_fallbacks") or []
-            if d_id:
-                ok = wdt.clone_unit(d_id, t_id, fallback_donors=fb_list)
-                print(f"[Battle.wdt] {d_id} -> {t_id}: {'OK' if ok else 'Донор не найден'}")
+            ok = wdt.clone_unit(d_id, t_id, fallback_donors=fb_list)
+            print(f"[Battle.wdt] {d_id} -> {t_id}: {'OK' if ok else 'Донор не найден'}")
         wdt.save(wdt_path)
 
-    # 2. Sounds\Midgard.wdb
+    # 2. Sounds\Midgard.wdb (только если передан sound_wdb или sound)
+    wdb_items = [it for it in clones if (it.get("sound_wdb") or it.get("sound"))]
     wdb_path = root / "Sounds" / "Midgard.wdb"
-    if wdb_path.exists():
+    if wdb_items and wdb_path.exists():
         ensure_backup(wdb_path)
         wdb = MidgardWdbHandler(wdb_path)
-        for item in clones:
+        for item in wdb_items:
             d_id = item.get("sound_wdb") or item.get("sound")
             t_id = item["target"]
-            if d_id:
-                cnt = wdb.clone_unit(d_id, t_id)
-                print(f"[Midgard.wdb] {d_id} -> {t_id}: склонировано {cnt} реплик")
+            cnt = wdb.clone_unit(d_id, t_id)
+            print(f"[Midgard.wdb] {d_id} -> {t_id}: склонировано {cnt} реплик")
         wdb.save(wdb_path)
 
-    # 3. Графические архивы Imgs\*.ff
+    # 3. Графические архивы Imgs\*.ff (только те архивы, для которых есть задачи)
     ff_mapping = [
         ("ISOUnit.ff", "iso"),
         ("BatUnits.ff", "battle"),
@@ -668,23 +711,23 @@ def clone_unit_everywhere(game_dir: str, clones: list[dict]):
         ("Events.ff", "face"),
     ]
     for ff_name, donor_key in ff_mapping:
+        ff_items = [it for it in clones if it.get(donor_key)]
         ff_path = root / "Imgs" / ff_name
-        if ff_path.exists():
+        if ff_items and ff_path.exists():
             ensure_backup(ff_path)
             ff = GraphicsFfHandler(ff_path)
-            for item in clones:
-                d_id = item.get(donor_key)
+            for item in ff_items:
+                d_id = item[donor_key]
                 t_id = item["target"]
-                if d_id:
-                    cnt = ff.clone_unit(d_id, t_id)
-                    print(f"[{ff_name}] {d_id} -> {t_id}: склонировано {cnt} записей")
+                cnt = ff.clone_unit(d_id, t_id)
+                print(f"[{ff_name}] {d_id} -> {t_id}: склонировано {cnt} записей")
             ff.save(ff_path)
 
 def delete_unit_assets(game_dir: str, target_uid: str):
     """Удаляет все следы пользовательского юнита из Battle.wdt, Midgard.wdb и Imgs/*.ff."""
     root = Path(game_dir)
     t_pref = target_uid.strip().upper()
-    if not t_pref.startswith("G000UU"):
+    if not (len(t_pref) == 10 and t_pref.startswith("G") and t_pref[1:4].isdigit() and t_pref[4:6] == "UU"):
         return
 
     # 1. Sounds\Battle.wdt
@@ -771,10 +814,14 @@ def delete_unit_assets(game_dir: str, target_uid: str):
                 records.append({"name": raw_name.decode("ascii", errors="ignore").upper(), "raw_name": raw_name, "a": a, "b": b, "c": c})
 
             del_i = next((i for i, r in enumerate(records) if r["name"] == t_pref), None)
-            if del_i is not None and del_i > 0:
-                records[del_i - 1]["c"] = records[del_i]["c"]
+            if del_i is not None:
+                if del_i == 0:
+                    new_first_fid = records[0]["c"] if records[0]["c"] is not None else first_fid
+                else:
+                    new_first_fid = first_fid
+                    records[del_i - 1]["c"] = records[del_i]["c"]
                 records.pop(del_i)
-                new_idx = bytearray(struct.pack("<II", len(records), first_fid))
+                new_idx = bytearray(struct.pack("<II", len(records), new_first_fid))
                 for i, r in enumerate(records):
                     new_idx += r["raw_name"] + b"\x00"
                     if i < len(records) - 1:

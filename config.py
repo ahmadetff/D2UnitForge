@@ -46,6 +46,8 @@ import shutil
 from datetime import datetime
 
 ZERO_BACKUP_NAME = "0000_INITIAL_ZERO"
+PROTECTED_DETACH_BACKUP_NAME = "0001_PRE_AUTODETACH"
+PROTECTED_BACKUP_NAMES = {ZERO_BACKUP_NAME, PROTECTED_DETACH_BACKUP_NAME}
 MAX_REGULAR_BACKUPS = 10
 
 TRACKED_GAME_FILES = [
@@ -56,6 +58,7 @@ TRACKED_GAME_FILES = [
     ("Globals", "Gbuild.DBF"),
     ("Globals", "Gimmu.dbf"),
     ("Globals", "GimmuC.dbf"),
+    ("Globals", "GUmodif.dbf"),
     ("Globals", "GDynUpgr.DBF"),
     ("Globals", "GLabi.dbf"),
     ("Globals", "GMabi.dbf"),
@@ -84,8 +87,13 @@ def _find_case_insensitive_file(folder, target_name):
     return None
 
 
-def _copy_tracked_files_to(target_dir, game_root, prefer_orig=False):
+def _copy_tracked_files_to(target_dir, game_root, prefer_orig=False, dbf_only=False, only_files=None):
+    allowed = {x.replace("\\", "/").lower() for x in only_files} if only_files else None
     for sub_dir, fname in TRACKED_GAME_FILES:
+        if dbf_only and sub_dir != "Globals":
+            continue
+        if allowed is not None and f"{sub_dir}/{fname}".lower() not in allowed:
+            continue
         src_folder = os.path.join(game_root, sub_dir)
         src_file = None
         if prefer_orig:
@@ -127,6 +135,34 @@ def ensure_zero_backup(game_root_dir=None):
     return zero_dir
 
 
+def ensure_pre_detach_backup(game_root_dir=None, details_text="Состояние файлов игры до авто-разделения BASE_UNIT"):
+    """Создаёт несгораемый защищённый бэкап перед авто-детачем, если его ещё нет."""
+    game_root = os.path.normpath(game_root_dir) if game_root_dir else os.path.dirname(DBF_DIR)
+    if not os.path.isdir(os.path.join(game_root, "Globals")):
+        return None
+    ensure_zero_backup(game_root)
+    b_root = get_game_backup_root(game_root)
+    os.makedirs(b_root, exist_ok=True)
+    detach_dir = os.path.join(b_root, PROTECTED_DETACH_BACKUP_NAME)
+    if os.path.exists(detach_dir):
+        return detach_dir
+
+    print("Создаём защищённый бэкап перед авто-разделением юнитов (0001_PRE_AUTODETACH)...")
+    os.makedirs(detach_dir, exist_ok=True)
+    _copy_tracked_files_to(detach_dir, game_root, prefer_orig=False)
+    ts_human = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+    with open(os.path.join(detach_dir, "meta.json"), "w", encoding="utf-8") as f:
+        json.dump({
+            "folder": PROTECTED_DETACH_BACKUP_NAME,
+            "title": "🔒 До авто-разделения BASE_UNIT",
+            "details": details_text,
+            "time": ts_human,
+            "is_zero": True,
+            "is_protected": True,
+        }, f, ensure_ascii=False, indent=2)
+    return detach_dir
+
+
 def init_paths(game_root_dir=None):
     ensure_zero_backup(game_root_dir)
 
@@ -134,14 +170,14 @@ def init_paths(game_root_dir=None):
 def _prune_old_backups(b_root):
     regular = sorted([
         d for d in os.listdir(b_root)
-        if d != ZERO_BACKUP_NAME and os.path.isdir(os.path.join(b_root, d))
+        if d not in PROTECTED_BACKUP_NAMES and os.path.isdir(os.path.join(b_root, d))
     ])
     while len(regular) > MAX_REGULAR_BACKUPS:
         oldest = regular.pop(0)
         shutil.rmtree(os.path.join(b_root, oldest), ignore_errors=True)
 
 
-def make_snapshot(action_title, details=""):
+def make_snapshot(action_title, details="", dbf_only=False, only_files=None):
     game_root = os.path.dirname(DBF_DIR)
     ensure_zero_backup(game_root)
     b_root = get_game_backup_root(game_root)
@@ -154,7 +190,7 @@ def make_snapshot(action_title, details=""):
     snap_dir = os.path.join(b_root, folder_name)
     os.makedirs(snap_dir, exist_ok=True)
 
-    _copy_tracked_files_to(snap_dir, game_root, prefer_orig=False)
+    _copy_tracked_files_to(snap_dir, game_root, prefer_orig=False, dbf_only=dbf_only, only_files=only_files)
 
     with open(os.path.join(snap_dir, "meta.json"), "w", encoding="utf-8") as f:
         json.dump({
@@ -190,10 +226,11 @@ def list_game_backups(game_root_dir=None):
                 pass
         items.append({
             "folder": folder,
-            "title": "Нулевой эталон" if folder == ZERO_BACKUP_NAME else folder,
+            "title": "Нулевой эталон" if folder == ZERO_BACKUP_NAME else ("🔒 До авто-разделения BASE_UNIT" if folder == PROTECTED_DETACH_BACKUP_NAME else folder),
             "details": "",
             "time": "",
-            "is_zero": (folder == ZERO_BACKUP_NAME),
+            "is_zero": (folder in PROTECTED_BACKUP_NAMES),
+            "is_protected": (folder in PROTECTED_BACKUP_NAMES),
         })
     items.sort(key=lambda x: (0 if x.get("is_zero") else 1, x.get("folder", "")), reverse=False)
     regular = [x for x in items if not x.get("is_zero")]
