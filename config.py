@@ -22,8 +22,22 @@ ICONBLD_FF = os.path.join(IMGS_DIR, "IconBld.ff")
 FACES_FF = os.path.join(IMGS_DIR, "Faces.ff")
 
 import sys
-_EXE_PATH = next(iter(sys.argv), __file__)
-BASE_DIR = os.path.dirname(os.path.abspath(_EXE_PATH)) if getattr(sys, "frozen", False) or "__compiled__" in globals() else os.path.dirname(os.path.abspath(__file__))
+def _resolve_base_dir():
+    if getattr(sys, "frozen", False) or "__compiled__" in globals():
+        for env_key in ("NUITKA_ONEFILE_BINARY", "NUITKA_ONEFILE_PARENT"):
+            val = os.environ.get(env_key)
+            if val and os.path.exists(val):
+                return os.path.dirname(os.path.abspath(val))
+        if sys.argv and sys.argv[0]:
+            cand = os.path.abspath(sys.argv[0])
+            if os.path.isfile(cand):
+                return os.path.dirname(cand)
+            if os.path.isfile(cand + ".exe"):
+                return os.path.dirname(cand + ".exe")
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+BASE_DIR = _resolve_base_dir()
 OUTPUT_HTML = os.path.join(BASE_DIR, "Disciples2_Unit_Catalog.html")
 
 # Словари

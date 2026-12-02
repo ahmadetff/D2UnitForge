@@ -9,7 +9,7 @@ import subprocess
 import urllib.request
 import urllib.error
 
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.3.2"
 GITHUB_REPO = "ahmadetff/D2UnitForge"  # Укажите ваш логин/репозиторий на GitHub
 
 PROTECTED_NAMES = {
@@ -111,11 +111,16 @@ def _is_compiled_app() -> bool:
 
 
 def _get_real_exe_path() -> str:
-    nuitka_bin = os.environ.get("NUITKA_ONEFILE_BINARY")
-    if nuitka_bin and os.path.exists(nuitka_bin):
-        return os.path.abspath(nuitka_bin)
-    if sys.argv and sys.argv[0].lower().endswith(".exe") and os.path.exists(sys.argv[0]):
-        return os.path.abspath(sys.argv[0])
+    for env_key in ("NUITKA_ONEFILE_BINARY", "NUITKA_ONEFILE_PARENT"):
+        val = os.environ.get(env_key)
+        if val and os.path.exists(val):
+            return os.path.abspath(val)
+    if sys.argv and sys.argv[0]:
+        cand = os.path.abspath(sys.argv[0])
+        if os.path.isfile(cand) and cand.lower().endswith(".exe"):
+            return cand
+        if os.path.isfile(cand + ".exe"):
+            return cand + ".exe"
     return os.path.abspath(sys.executable)
 
 
@@ -142,10 +147,17 @@ def download_and_apply_update(download_url: str, asset_name: str = "") -> tuple[
             bat_path = os.path.join(tmp_dir, "apply_upd.bat")
             with open(bat_path, "w", encoding="cp866") as bf:
                 bf.write("@echo off\r\n")
-                bf.write("timeout /t 2 /nobreak >nul\r\n")
-                bf.write(f'move /y "{dl_path}" "{real_exe}"\r\n')
+                bf.write("set /a tries=0\r\n")
+                bf.write(":retry_move\r\n")
+                bf.write("timeout /t 1 /nobreak >nul\r\n")
+                bf.write(f'move /y "{dl_path}" "{real_exe}" >nul 2>&1\r\n')
+                bf.write("if errorlevel 1 (\r\n")
+                bf.write("    set /a tries+=1\r\n")
+                bf.write("    if %tries% LSS 15 goto retry_move\r\n")
+                bf.write(")\r\n")
                 bf.write(f'start "" "{real_exe}"\r\n')
-            subprocess.Popen([cmd_exe, "/c", bat_path], creationflags=0x08000000)
+                bf.write(f'rmdir /s /q "{tmp_dir}" >nul 2>&1\r\n')
+            subprocess.Popen([cmd_exe, "/c", bat_path], creationflags=0x08000000, close_fds=True)
             return True, "RESTART_REQUIRED"
 
         extract_dir = os.path.join(tmp_dir, "extracted")

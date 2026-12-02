@@ -139,9 +139,10 @@ def build_overwrite_diff_plan(
             plan["need_gattacks"] = True
             plan["reasons"].append(f"Параметры атаки #{idx + 1}")
 
-    if new_aids != old_aids:
+    if new_aids != old_aids or plan["need_gattacks"]:
         plan["need_gunits"] = True
-        plan["reasons"].append("Слоты атак юнита")
+        if new_aids != old_aids:
+            plan["reasons"].append("Слоты атак юнита")
     # Проверка базовых и расширенных статов в Gunits.dbf
     adv_dbf = payload.get("adv_dbf") or {}
     leader_in = payload.get("leader_stats") or {}

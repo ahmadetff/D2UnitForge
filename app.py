@@ -2103,10 +2103,12 @@ def save_edited_unit(payload):
             if av and av != "g000000000":
                 shared_attack_ids.add(av)
 
-    final_att_ids = [
-        clean_id(src_row.get("ATTACK_ID")).lower() or "g000000000",
-        clean_id(src_row.get("ATTACK2_ID")).lower() or "g000000000",
-    ]
+    final_att_ids = ["g000000000", "g000000000"]
+    for i_def, a_def in enumerate(attacks_in[:2]):
+        if isinstance(a_def, dict):
+            def_id = clean_id(a_def.get("id")).lower()
+            if def_id and def_id != "g000000000":
+                final_att_ids[i_def] = def_id
     need_write_attacks = (mode != "overwrite" or bool(diff_plan and diff_plan["need_gattacks"]))
     if need_write_attacks:
         final_att_ids = ["g000000000", "g000000000"]
@@ -2134,7 +2136,8 @@ def save_edited_unit(payload):
         raw_rch_val = rch_source_edit.get("reach_id") if rch_source_edit.get("reach_id") is not None else (src_a["REACH"] or 3)
         new_rch = custom_reaches.sanitize_reach_id(DBF_DIR, raw_rch_val, fallback=3)
         is_heal = (a_edit.get("val_label") == "Лечение")
-        can_edit_in_place = (mode == "overwrite" and orig_aid not in shared_attack_ids)
+        has_alt_edit = (idx == 0 and isinstance(a_edit.get("alt_attack_data"), dict))
+        can_edit_in_place = (mode == "overwrite" and orig_aid not in shared_attack_ids and not has_alt_edit)
 
         if can_edit_in_place:
             ow_fields = {
@@ -2172,7 +2175,7 @@ def save_edited_unit(payload):
                 if c_num in (6, 14):
                     ow_fields["QTY_HEAL"] = new_val
                     ow_fields["QTY_DAM"] = 0
-                elif c_num in (1, 2, 12, 13, 15, 23):
+                elif c_num in (1, 2, 12, 13, 15, 23, 25):
                     ow_fields["QTY_DAM"] = new_val
                     ow_fields["QTY_HEAL"] = 0
                 else:
@@ -2287,7 +2290,7 @@ def save_edited_unit(payload):
                 if c_num in (6, 14):
                     att_data["QTY_HEAL"] = new_val
                     att_data["QTY_DAM"] = 0
-                elif c_num in (1, 2, 12, 13, 15, 23):
+                elif c_num in (1, 2, 12, 13, 15, 23, 25):
                     att_data["QTY_DAM"] = new_val
                     att_data["QTY_HEAL"] = 0
                 else:
@@ -2342,7 +2345,7 @@ def save_edited_unit(payload):
                                 if alt_cls in (6, 14):
                                     alt_data["QTY_HEAL"] = alt_val
                                     alt_data["QTY_DAM"] = 0
-                                elif alt_cls in (1, 2, 12, 13, 15, 23):
+                                elif alt_cls in (1, 2, 12, 13, 15, 23, 25):
                                     alt_data["QTY_DAM"] = alt_val
                                     alt_data["QTY_HEAL"] = 0
                                 else:
@@ -2522,7 +2525,7 @@ def save_edited_unit(payload):
         root_cfg.ensure_dbf_integrity(GATTACKS_DBF)
 
     # 3. Запись юнита (Gunits.dbf) — открываем таблицу на запись только если Gunits.dbf реально меняется
-    need_write_gunits = (mode != "overwrite" or not diff_plan or bool(diff_plan.get("need_gunits")))
+    need_write_gunits = (mode != "overwrite" or need_write_attacks or not diff_plan or bool(diff_plan.get("need_gunits")))
     if need_write_gunits:
         t_units = dbf.Table(GUNITS_DBF, codepage="cp866")
         t_units.open(mode=dbf.READ_WRITE)
@@ -2663,7 +2666,7 @@ def save_edited_unit(payload):
                 extra_ow_fields["SCOUT"] = max(0, int(leader_updates.get("SCOUT") if "SCOUT" in leader_updates else (adv_dbf.get("SCOUT") if adv_dbf.get("SCOUT") is not None else 4)))
                 extra_ow_fields["LEADERSHIP"] = max(min_lead_ow, int(leader_updates.get("LEADERSHIP") if "LEADERSHIP" in leader_updates else (adv_dbf.get("LEADERSHIP") or 3)))
 
-        if not diff_plan or diff_plan["need_gunits"]:
+        if need_write_gunits:
             upd = {
                 "NAME_TXT": n_tid,
                 "DESC_TXT": d_tid,
@@ -2963,6 +2966,7 @@ def save_edited_unit(payload):
         set_progress(False)
         return ok_b, msg_b, final_uid.upper()
 
+    print(f"DEBUG SAVE: mode={mode}, uid={final_uid}, final_att_ids={final_att_ids}, attacks_in={[(a.get('id'), a.get('atk_class'), a.get('val_num')) for a in attacks_in if isinstance(a, dict)]}")
     build_units_metadata()
     set_progress(False)
     return True, f"Юнит успешно сохранён ({final_uid.upper()})! Бэкап: {snap['folder']}", final_uid.upper()

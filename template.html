@@ -1945,7 +1945,7 @@
                             </div>
                             <div class="adv-row"><span style="color:#aaa;">Количество:</span>
                                 <div style="display:flex; align-items:center; gap:4px;">
-                                    <input type="number" id="edit-alt-val-${atkIdx}" class="u-edit-input u-edit-num" min="0" max="300" value="${Array.of(1, 2, 6, 12, 13, 14, 15, 23).includes(aCls) ? (d.val_num ?? 0) : 0}" ${!Array.of(1, 2, 6, 12, 13, 14, 15, 23).includes(aCls) ? 'disabled style="opacity:0.45; cursor:not-allowed;"' : ''}>
+                                    <input type="number" id="edit-alt-val-${atkIdx}" class="u-edit-input u-edit-num" min="0" max="300" value="${Array.of(1, 2, 6, 12, 13, 14, 15, 23, 25).includes(aCls) ? (d.val_num ?? 0) : 0}" ${!Array.of(1, 2, 6, 12, 13, 14, 15, 23, 25).includes(aCls) ? 'disabled style="opacity:0.45; cursor:not-allowed;"' : ''}>
                                     ${aCls === 14 ? '<span style="color:#f1c40f; font-weight:bold;">%</span>' : ''}
                                 </div>
                             </div>
@@ -2064,7 +2064,7 @@
                         <div style="display:flex; justify-content:space-between; align-items:center; padding:3px 0;">
                             <span style="color:#999; font-weight:600;">Количество (макс 300):</span>
                             <div style="display:flex; align-items:center; gap:4px;">
-                                <input type="number" id="edit-atk-val-${idx}" class="u-edit-input u-edit-num" min="0" max="300" value="${(!isAdvancedEdit || Array.of(1, 2, 6, 12, 13, 14, 15, 23).includes(curCls)) ? (atk.val_num || 0) : 0}" ${(isAdvancedEdit && !Array.of(1, 2, 6, 12, 13, 14, 15, 23).includes(curCls)) ? 'disabled style="opacity:0.45; cursor:not-allowed;"' : ''}>
+                                <input type="number" id="edit-atk-val-${idx}" class="u-edit-input u-edit-num" min="0" max="300" value="${(!isAdvancedEdit || Array.of(1, 2, 6, 12, 13, 14, 15, 23, 25).includes(curCls)) ? (atk.val_num || 0) : 0}" ${(isAdvancedEdit && !Array.of(1, 2, 6, 12, 13, 14, 15, 23, 25).includes(curCls)) ? 'disabled style="opacity:0.45; cursor:not-allowed;"' : ''}>
                                 ${(isAdvancedEdit && curCls === 14) ? '<span style="color:#f1c40f; font-weight:bold;">%</span>' : ''}
                             </div>
                         </div>
@@ -2168,10 +2168,10 @@
             }
             if (Array.of(6, 14).includes(clsNum)) {
                 draftAttacks[idx].val_label = 'Лечение';
-            } else if (Array.of(1, 2, 12, 13, 15, 23).includes(clsNum)) {
+            } else if (Array.of(1, 2, 12, 13, 15, 23, 25).includes(clsNum)) {
                 draftAttacks[idx].val_label = 'Урон';
             }
-            if (!Array.of(1, 2, 6, 12, 13, 14, 15, 23).includes(clsNum)) {
+            if (!Array.of(1, 2, 6, 12, 13, 14, 15, 23, 25).includes(clsNum)) {
                 draftAttacks[idx].val_num = 0;
             }
             if (Array.of(17, 21, 22).includes(clsNum)) {
@@ -2299,10 +2299,10 @@
             }
             if (Array.of(6, 14).includes(clsNum)) {
                 d.val_label = 'Лечение';
-            } else if (Array.of(1, 2, 12, 13, 15, 23).includes(clsNum)) {
+            } else if (Array.of(1, 2, 12, 13, 15, 23, 25).includes(clsNum)) {
                 d.val_label = 'Урон';
             }
-            if (!Array.of(1, 2, 6, 12, 13, 14, 15, 23).includes(clsNum)) {
+            if (!Array.of(1, 2, 6, 12, 13, 14, 15, 23, 25).includes(clsNum)) {
                 d.val_num = 0;
             }
             if (Array.of(17, 21, 22).includes(clsNum)) {
