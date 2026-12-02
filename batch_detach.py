@@ -276,11 +276,32 @@ def run_detach_all_base_units(game_dir: str, dry_run: bool = False):
     def _uid_key(u: str) -> str:
         return u[4:] if (len(u) >= 10 and u.startswith("G") and u[1:4].isdigit()) else u
 
+    def _get_anim_index_prefs(ff_obj) -> set[str]:
+        if not ff_obj:
+            return set()
+        res_p = {fn[:10] for fn in ff_obj.files if len(fn) >= 10}
+        idx_id = ff_obj._find_system_file("INDEX.OPT")
+        if idx_id and idx_id in ff_obj.active_records:
+            idx_rec = ff_obj.active_records[idx_id]
+            idx_data = bytes(idx_rec["raw_block"][:idx_rec["size"]])
+            if len(idx_data) >= 4:
+                cnt = cue.read_u32(idx_data, 0)
+                p = 4
+                for _ in range(cnt):
+                    if p + 4 > len(idx_data):
+                        break
+                    p += 4
+                    nm, p = cue.read_cstring(idx_data, p)
+                    p += 8
+                    if len(nm) >= 10:
+                        res_p.add(nm[:10].upper())
+        return res_p
+
     ev_index_names = _get_events_index_names(ev_ff) if ev_ff else set()
     ev_exact = {n[:10] for n in ev_index_names if len(n) >= 10} | ({fn[:10] for fn in ev_ff.files if len(fn) >= 10} if ev_ff else set())
     fc_exact = {fn[:10] for fn in faces_ff.files if len(fn) >= 10} if faces_ff else set()
-    bt_exact = {fn[:10] for fn in bat_ff.files if len(fn) >= 10} if bat_ff else set()
-    is_exact = {fn[:10] for fn in iso_ff.files if len(fn) >= 10} if iso_ff else set()
+    bt_exact = _get_anim_index_prefs(bat_ff)
+    is_exact = _get_anim_index_prefs(iso_ff)
 
     ev_own_keys = {_uid_key(u) for u in ev_exact}
     fc_own_keys = {_uid_key(u) for u in fc_exact}
@@ -595,6 +616,8 @@ def run_detach_all_base_units(game_dir: str, dry_run: bool = False):
     t_units = dbf.Table(str(gunits_path), codepage="cp866")
     t_units.open(mode=dbf.READ_WRITE)
     for rec in t_units:
+        if dbf.is_deleted(rec):
+            continue
         if str(rec["UNIT_ID"]).strip().lower() in target_set:
             dbf.write(rec, BASE_UNIT="g000000000")
     t_units.close()
