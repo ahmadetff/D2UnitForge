@@ -1229,7 +1229,7 @@ def create_leveled_unit_clone(donor_uid, target_level, custom_name=""):
             return aid
         t_att = dbf.Table(GATTACKS_DBF, codepage="cp866")
         t_att.open(mode=dbf.READ_WRITE)
-        src_rec = next((r for r in t_att if str(r["ATT_ID"]).strip().lower() == aid), None)
+        src_rec = next((r for r in t_att if not dbf.is_deleted(r) and str(r["ATT_ID"]).strip().lower() == aid), None)
         if not src_rec:
             t_att.close()
             return aid
@@ -1255,7 +1255,7 @@ def create_leveled_unit_clone(donor_uid, target_level, custom_name=""):
     # 3. Создаём новую запись юнита в Gunits.dbf
     t_units = dbf.Table(GUNITS_DBF, codepage="cp866")
     t_units.open(mode=dbf.READ_WRITE)
-    src_u_rec = next((r for r in t_units if str(r["UNIT_ID"]).strip().lower() == d_uid), None)
+    src_u_rec = next((r for r in t_units if not dbf.is_deleted(r) and str(r["UNIT_ID"]).strip().lower() == d_uid), None)
     unit_data = {f: src_u_rec[f] for f in t_units.field_names}
 
     old_hp = max(1, int(unit_data.get("HIT_POINT") or 1))
@@ -1312,7 +1312,7 @@ def create_leveled_unit_clone(donor_uid, target_level, custom_name=""):
         if os.path.exists(immu_path):
             t_im = dbf.Table(immu_path, codepage="cp866")
             t_im.open(mode=dbf.READ_WRITE)
-            to_copy = [{f: r[f] for f in t_im.field_names} for r in t_im if str(r["UNIT_ID"]).strip().lower() == d_uid]
+            to_copy = [{f: r[f] for f in t_im.field_names} for r in t_im if not dbf.is_deleted(r) and str(r["UNIT_ID"]).strip().lower() == d_uid]
             for item in to_copy:
                 item["UNIT_ID"] = new_unit_id
                 t_im.append(item)
@@ -1356,7 +1356,7 @@ def apply_building_unit_change(bid, new_uid, target_uid=""):
 
     table = dbf.Table(GUNITS_DBF, codepage="cp866")
     table.open(mode=dbf.READ_WRITE)
-    all_recs = list(table)
+    all_recs = [r for r in table if not dbf.is_deleted(r)]
 
     if t_uid:
         old_rec = next((r for r in all_recs if str(r["UNIT_ID"]).strip().lower() == t_uid), None)
@@ -1447,6 +1447,8 @@ def apply_building_unit_change(bid, new_uid, target_uid=""):
         table_grace = dbf.Table(grace_path, codepage="cp866")
         table_grace.open(mode=dbf.READ_WRITE)
         for record in table_grace:
+            if dbf.is_deleted(record):
+                continue
             for field in table_grace.field_names:
                 if field != "RACE_ID":
                     val = str(record[field]).strip().lower()
@@ -1624,7 +1626,7 @@ def apply_race_leader_change(race_id, slot_field, old_uid, new_uid, auto_clone=F
 
             t_units = dbf.Table(GUNITS_DBF, codepage="cp866")
             t_units.open(mode=dbf.READ_WRITE)
-            u_rec = next((r for r in t_units if str(r["UNIT_ID"]).strip().lower() == new_uid.lower()), None)
+            u_rec = next((r for r in t_units if not dbf.is_deleted(r) and str(r["UNIT_ID"]).strip().lower() == new_uid.lower()), None)
             u_data = {f: u_rec[f] for f in t_units.field_names}
 
             # Гарантируем валидные LEADER_CAT, ABIL_TXT, MOVE, SCOUT и LEADERSHIP для лидера столицы
@@ -1680,7 +1682,7 @@ def apply_race_leader_change(race_id, slot_field, old_uid, new_uid, auto_clone=F
         else:
             t_units = dbf.Table(GUNITS_DBF, codepage="cp866")
             t_units.open(mode=dbf.READ_WRITE)
-            u_rec = next((r for r in t_units if str(r["UNIT_ID"]).strip().lower() == final_uid), None)
+            u_rec = next((r for r in t_units if not dbf.is_deleted(r) and str(r["UNIT_ID"]).strip().lower() == final_uid), None)
             if u_rec:
                 dbf.write(u_rec, RACE_ID=race_id.lower(), BRANCH=5)
             t_units.close()
@@ -1693,6 +1695,8 @@ def apply_race_leader_change(race_id, slot_field, old_uid, new_uid, auto_clone=F
         t_gr.open(mode=dbf.READ_WRITE)
         updated_grace = False
         for rec in t_gr:
+            if dbf.is_deleted(rec):
+                continue
             if str(rec["RACE_ID"]).strip().upper() == race_id:
                 dbf.write(rec, **{slot_field: final_uid})
                 updated_grace = True
@@ -1714,7 +1718,7 @@ def apply_race_leader_change(race_id, slot_field, old_uid, new_uid, auto_clone=F
                 t_gl.open(mode=dbf.READ_WRITE)
                 has_del = False
                 for rec in t_gl:
-                    if str(rec["UNIT_ID"]).strip().lower() == final_uid:
+                    if not dbf.is_deleted(rec) and str(rec["UNIT_ID"]).strip().lower() == final_uid:
                         dbf.delete(rec)
                         has_del = True
                 if has_del:
@@ -1722,7 +1726,7 @@ def apply_race_leader_change(race_id, slot_field, old_uid, new_uid, auto_clone=F
                 perks_to_copy = [
                     {fn: rec[fn] for fn in t_gl.field_names}
                     for rec in t_gl
-                    if str(rec["UNIT_ID"]).strip().lower() == old_low
+                    if not dbf.is_deleted(rec) and str(rec["UNIT_ID"]).strip().lower() == old_low
                 ]
                 if not perks_to_copy:
                     fallback_ldr = next(
@@ -1737,7 +1741,7 @@ def apply_race_leader_change(race_id, slot_field, old_uid, new_uid, auto_clone=F
                     perks_to_copy = [
                         {fn: rec[fn] for fn in t_gl.field_names}
                         for rec in t_gl
-                        if str(rec["UNIT_ID"]).strip().lower() == fallback_ldr
+                        if not dbf.is_deleted(rec) and str(rec["UNIT_ID"]).strip().lower() == fallback_ldr
                     ]
                 seen_abilities = set()
                 abi_col = next((fn for fn in t_gl.field_names if fn.upper() in ("L_ABILITY", "ABILITY_ID", "ABI_ID")), None)
@@ -1828,7 +1832,7 @@ def apply_race_guardian_change(race_id, old_uid, new_uid, auto_clone=True, custo
         final_uid = new_uid.lower()
         t_units = dbf.Table(GUNITS_DBF, codepage="cp866")
         t_units.open(mode=dbf.READ_WRITE)
-        src_rec = next((r for r in t_units if str(r["UNIT_ID"]).strip().lower() == new_uid.lower()), None)
+        src_rec = next((r for r in t_units if not dbf.is_deleted(r) and str(r["UNIT_ID"]).strip().lower() == new_uid.lower()), None)
 
         if auto_clone:
             tglobal_rows = load_dbf_data(TGLOBAL_DBF)
@@ -1878,7 +1882,7 @@ def apply_race_guardian_change(race_id, old_uid, new_uid, auto_clone=True, custo
                 if os.path.exists(immu_path):
                     t_im = dbf.Table(immu_path, codepage="cp866")
                     t_im.open(mode=dbf.READ_WRITE)
-                    to_copy = [{f: r[f] for f in t_im.field_names} for r in t_im if str(r["UNIT_ID"]).strip().lower() == new_uid.lower()]
+                    to_copy = [{f: r[f] for f in t_im.field_names} for r in t_im if not dbf.is_deleted(r) and str(r["UNIT_ID"]).strip().lower() == new_uid.lower()]
                     for item in to_copy:
                         item["UNIT_ID"] = final_uid
                         t_im.append(item)
@@ -1913,6 +1917,8 @@ def apply_race_guardian_change(race_id, old_uid, new_uid, auto_clone=True, custo
         updated_grace = False
         active_guardians = set()
         for rec in t_gr:
+            if dbf.is_deleted(rec):
+                continue
             if str(rec["RACE_ID"]).strip().upper() == race_id:
                 dbf.write(rec, GUARDIAN=final_uid)
                 updated_grace = True
@@ -1931,7 +1937,7 @@ def apply_race_guardian_change(race_id, old_uid, new_uid, auto_clone=True, custo
         if old_low and old_low != "g000000000" and old_low != final_uid and old_low not in active_guardians:
             t_u_old = dbf.Table(GUNITS_DBF, codepage="cp866")
             t_u_old.open(mode=dbf.READ_WRITE)
-            old_rec = next((r for r in t_u_old if str(r["UNIT_ID"]).strip().lower() == old_low), None)
+            old_rec = next((r for r in t_u_old if not dbf.is_deleted(r) and str(r["UNIT_ID"]).strip().lower() == old_low), None)
             if old_rec and int(old_rec["UNIT_CAT"] or 0) == 8:
                 dbf.write(old_rec, UNIT_CAT=0, BRANCH=0)
             t_u_old.close()
@@ -1965,6 +1971,8 @@ def apply_building_text_change(bid, new_title, new_desc):
     updated_name = False
     updated_desc = False
     for rec in t_glob:
+        if dbf.is_deleted(rec):
+            continue
         tid = str(rec["TXT_ID"]).strip().lower()
         if tid == name_txt_id:
             dbf.write(rec, TEXT=new_title)
@@ -2071,7 +2079,7 @@ def save_edited_unit(payload):
                     t_glob.append({"TXT_ID": n_tid, "TEXT": new_name, "VERIFIED": False, "CONTEXT": ""})
                 else:
                     for rec in t_glob:
-                        if str(rec["TXT_ID"]).strip().lower() == n_tid:
+                        if not dbf.is_deleted(rec) and str(rec["TXT_ID"]).strip().lower() == n_tid:
                             dbf.write(rec, TEXT=new_name)
                             break
             if desc_changed:
@@ -2080,7 +2088,7 @@ def save_edited_unit(payload):
                     t_glob.append({"TXT_ID": d_tid, "TEXT": new_desc, "VERIFIED": False, "CONTEXT": ""})
                 else:
                     for rec in t_glob:
-                        if str(rec["TXT_ID"]).strip().lower() == d_tid:
+                        if not dbf.is_deleted(rec) and str(rec["TXT_ID"]).strip().lower() == d_tid:
                             dbf.write(rec, TEXT=new_desc)
                             break
             t_glob.close()
@@ -2114,7 +2122,7 @@ def save_edited_unit(payload):
         final_att_ids = ["g000000000", "g000000000"]
         t_att = dbf.Table(GATTACKS_DBF, codepage="cp866")
         t_att.open(mode=dbf.READ_WRITE)
-        att_recs = list(t_att)
+        att_recs = [r for r in t_att if not dbf.is_deleted(r)]
     else:
         t_att = None
         att_recs = []
@@ -2155,7 +2163,7 @@ def save_edited_unit(payload):
                 t_g2.open(mode=dbf.READ_WRITE)
                 if a_ntid and a_ntid != "x000000000":
                     for r_g in t_g2:
-                        if str(r_g["TXT_ID"]).strip().lower() == a_ntid:
+                        if not dbf.is_deleted(r_g) and str(r_g["TXT_ID"]).strip().lower() == a_ntid:
                             dbf.write(r_g, TEXT=custom_atk_name)
                             break
                 else:
@@ -2529,7 +2537,7 @@ def save_edited_unit(payload):
     if need_write_gunits:
         t_units = dbf.Table(GUNITS_DBF, codepage="cp866")
         t_units.open(mode=dbf.READ_WRITE)
-        src_u_rec = next((r for r in t_units if str(r["UNIT_ID"]).strip().lower() == src_uid), None)
+        src_u_rec = next((r for r in t_units if not dbf.is_deleted(r) and str(r["UNIT_ID"]).strip().lower() == src_uid), None)
     else:
         t_units = None
         src_u_rec = src_row
@@ -2835,6 +2843,8 @@ def save_edited_unit(payload):
                     t_u_dep = dbf.Table(GUNITS_DBF, codepage="cp866")
                     t_u_dep.open(mode=dbf.READ_WRITE)
                     for r_dep in t_u_dep:
+                        if dbf.is_deleted(r_dep):
+                            continue
                         cur_du = str(r_dep["UNIT_ID"]).strip().lower()
                         if cur_du in dep_ids and "BASE_UNIT" in t_u_dep.field_names:
                             dbf.write(r_dep, BASE_UNIT=cur_du)
@@ -2843,7 +2853,7 @@ def save_edited_unit(payload):
 
             t_u_gfx = dbf.Table(GUNITS_DBF, codepage="cp866")
             t_u_gfx.open(mode=dbf.READ_WRITE)
-            rec_gfx = next((r for r in t_u_gfx if str(r["UNIT_ID"]).strip().lower() == final_uid), None)
+            rec_gfx = next((r for r in t_u_gfx if not dbf.is_deleted(r) and str(r["UNIT_ID"]).strip().lower() == final_uid), None)
             if rec_gfx and "BASE_UNIT" in t_u_gfx.field_names:
                 dbf.write(rec_gfx, BASE_UNIT="g000000000")
             t_u_gfx.close()
@@ -2945,7 +2955,7 @@ def save_edited_unit(payload):
             t_gm.open(mode=dbf.READ_WRITE)
             had_changes = False
             for rec in t_gm:
-                if str(rec["UNIT_ID"]).strip().lower() == final_uid:
+                if not dbf.is_deleted(rec) and str(rec["UNIT_ID"]).strip().lower() == final_uid:
                     dbf.delete(rec)
                     had_changes = True
             if had_changes:
@@ -2966,7 +2976,6 @@ def save_edited_unit(payload):
         set_progress(False)
         return ok_b, msg_b, final_uid.upper()
 
-    print(f"DEBUG SAVE: mode={mode}, uid={final_uid}, final_att_ids={final_att_ids}, attacks_in={[(a.get('id'), a.get('atk_class'), a.get('val_num')) for a in attacks_in if isinstance(a, dict)]}")
     build_units_metadata()
     set_progress(False)
     return True, f"Юнит успешно сохранён ({final_uid.upper()})! Бэкап: {snap['folder']}", final_uid.upper()
@@ -3075,6 +3084,8 @@ def delete_custom_unit(uid):
     t_units = dbf.Table(GUNITS_DBF, codepage="cp866")
     t_units.open(mode=dbf.READ_WRITE)
     for rec in t_units:
+        if dbf.is_deleted(rec):
+            continue
         cur_u = str(rec["UNIT_ID"]).strip().lower()
         if cur_u == t_uid:
             dbf.delete(rec)
@@ -3093,6 +3104,8 @@ def delete_custom_unit(uid):
         t_att = dbf.Table(GATTACKS_DBF, codepage="cp866")
         t_att.open(mode=dbf.READ_WRITE)
         for rec in t_att:
+            if dbf.is_deleted(rec):
+                continue
             if str(rec["ATT_ID"]).strip().lower() in att_ids_to_del:
                 for tc in ("NAME_TXT", "DESC_TXT"):
                     tv = str(rec[tc]).strip().lower()
@@ -3108,6 +3121,8 @@ def delete_custom_unit(uid):
             t_tr.open(mode=dbf.READ_WRITE)
             has_tr_del = False
             for rec in t_tr:
+                if dbf.is_deleted(rec):
+                    continue
                 if str(rec["ATTACK_ID"]).strip().lower() in att_ids_to_del:
                     dbf.delete(rec)
                     has_tr_del = True
@@ -3121,6 +3136,8 @@ def delete_custom_unit(uid):
         t_glob = dbf.Table(TGLOBAL_DBF, codepage="cp866")
         t_glob.open(mode=dbf.READ_WRITE)
         for rec in t_glob:
+            if dbf.is_deleted(rec):
+                continue
             if str(rec["TXT_ID"]).strip().lower() in txt_ids_to_del:
                 dbf.delete(rec)
         t_glob.close()
@@ -3134,6 +3151,8 @@ def delete_custom_unit(uid):
             t_im.open(mode=dbf.READ_WRITE)
             has_del = False
             for rec in t_im:
+                if dbf.is_deleted(rec):
+                    continue
                 if str(rec["UNIT_ID"]).strip().lower() == t_uid:
                     dbf.delete(rec)
                     has_del = True
@@ -3148,6 +3167,8 @@ def delete_custom_unit(uid):
         t_dyn = dbf.Table(gdyn_path, codepage="cp866")
         t_dyn.open(mode=dbf.READ_WRITE)
         for rec in t_dyn:
+            if dbf.is_deleted(rec):
+                continue
             if str(rec["UPGRADE_ID"]).strip().lower() in dyn_ids_to_del:
                 dbf.delete(rec)
         t_dyn.pack()
@@ -3160,6 +3181,8 @@ def delete_custom_unit(uid):
         t_gr = dbf.Table(grace_path, codepage="cp866")
         t_gr.open(mode=dbf.READ_WRITE)
         for rec in t_gr:
+            if dbf.is_deleted(rec):
+                continue
             for fn in t_gr.field_names:
                 if fn != "RACE_ID" and str(rec[fn]).strip().lower() == t_uid:
                     dbf.write(rec, **{fn: "g000000000"})
@@ -3173,6 +3196,8 @@ def delete_custom_unit(uid):
             t_gl.open(mode=dbf.READ_WRITE)
             has_del = False
             for rec in t_gl:
+                if dbf.is_deleted(rec):
+                    continue
                 if str(rec["UNIT_ID"]).strip().lower() == t_uid:
                     dbf.delete(rec)
                     has_del = True
