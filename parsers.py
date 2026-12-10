@@ -11,17 +11,17 @@ def clean_id(val):
     return str(val).strip()
 
 def remove_magenta(img, is_effect=False):
-    """Удаляет розовый фон (255, 0, 255) и делает его прозрачным."""
+    """Удаляет розовый (255, 0, 255) и зелёный (0, 255, 0) хромакей и делает его прозрачным."""
     img = img.convert("RGBA")
     datas = img.getdata()
     if is_effect:
         new_data = [
-            (0, 0, 0, 0) if ((r > 230 and g < 25 and b > 230) or (r < 15 and g < 15 and b < 15)) else (r, g, b, max(r, g, b))
+            (0, 0, 0, 0) if ((r > 230 and g < 25 and b > 230) or (g > 235 and r < 25 and b < 25) or (r < 15 and g < 15 and b < 15)) else (r, g, b, max(r, g, b))
             for (r, g, b, a) in datas
         ]
     else:
         new_data = [
-            (255, 255, 255, 0) if (r > 230 and g < 25 and b > 230) else (r, g, b, a)
+            (255, 255, 255, 0) if ((r > 230 and g < 25 and b > 230) or (g > 235 and r < 25 and b < 25)) else (r, g, b, a)
             for (r, g, b, a) in datas
         ]
     img.putdata(new_data)
@@ -54,9 +54,36 @@ def fix_capital_layer_transparency(img, is_overlay=False):
     return img
 
 def load_dbf_data(filepath):
-    if not os.path.exists(filepath): return []
-    try: return list(DBF(filepath, encoding='cp866', char_decode_errors='ignore', ignore_missing_memofile=True))
-    except: return []
+    if not os.path.exists(filepath):
+        return []
+    try:
+        rows = list(DBF(filepath, encoding='cp866', char_decode_errors='ignore', ignore_missing_memofile=True))
+        if rows or os.path.getsize(filepath) <= 64:
+            return rows
+    except Exception:
+        pass
+
+    # Изолированный резервный парсер для нестандартных модовых DBF (например, Slasher MNS 3.0)
+    try:
+        import dbf as _dbf
+        tbl = _dbf.Table(filepath, codepage='cp866', ignore_memos=True)
+        tbl.open(mode=_dbf.READ_ONLY)
+        fnames = list(tbl.field_names)
+        fallback_rows = []
+        for rec in tbl:
+            if _dbf.is_deleted(rec):
+                continue
+            row_dict = {}
+            for fn in fnames:
+                try:
+                    row_dict[fn] = rec[fn]
+                except Exception:
+                    row_dict[fn] = None
+            fallback_rows.append(row_dict)
+        tbl.close()
+        return fallback_rows
+    except Exception:
+        return []
 
 def parse_capital_icons_ff(filepath):
     """Извлекает 5 анимированных иконок столиц (GIF) из IsoAnim.ff."""

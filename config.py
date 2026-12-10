@@ -295,7 +295,6 @@ def ensure_dbf_integrity(dbf_path):
         f.seek(0)
         f.write(raw)
         f.truncate()
-        import json
 
 SETTINGS_JSON = os.path.join(BASE_DIR, "settings.json")
 
@@ -348,3 +347,42 @@ def save_game_dir_setting(game_dir):
 
 
 GAME_DIR = load_saved_game_dir()
+
+def _last_dirs_file() -> str:
+    return os.path.join(BASE_DIR, ".d2uf_last_dirs.json")
+
+
+def get_last_dir(category: str = "default", fallback: str = "") -> str:
+    try:
+        p = _last_dirs_file()
+        if os.path.isfile(p):
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            saved = str(data.get(category) or "").strip()
+            if saved and os.path.isdir(saved):
+                return saved
+    except Exception:
+        pass
+    if fallback and os.path.isdir(fallback):
+        return fallback
+    return GAME_DIR if os.path.isdir(GAME_DIR) else BASE_DIR
+
+
+def set_last_dir(path_or_file: str, category: str = "default") -> None:
+    if not path_or_file:
+        return
+    norm = os.path.normpath(path_or_file)
+    folder = norm if os.path.isdir(norm) else os.path.dirname(norm)
+    if not folder or not os.path.isdir(folder):
+        return
+    try:
+        p = _last_dirs_file()
+        data = {}
+        if os.path.isfile(p):
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        data[category] = folder
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass

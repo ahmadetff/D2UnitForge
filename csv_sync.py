@@ -9,7 +9,7 @@ from parsers import load_dbf_data
 SUPPORTED_TABLES = {
     "GUNITS.DBF": {"key": "UNIT_ID", "title": "Юниты (Gunits.dbf)"},
     "GDYNUPGR.DBF": {"key": "UPGRADE_ID", "title": "Прокачка по уровням (GDynUpgr.dbf)"},
-    "GATTACKS.DBF": {"key": "ATTACK_ID", "title": "Атаки и способности (Gattacks.dbf)"},
+    "GATTACKS.DBF": {"key": "ATT_ID", "title": "Атаки и способности (Gattacks.dbf)"},
     "TGLOBAL.DBF": {"key": "TXT_ID", "title": "Тексты и описания (Tglobal.dbf)"},
     "GBUILD.DBF": {"key": "BUILD_ID", "title": "Постройки столицы (Gbuild.dbf)"},
 }
@@ -49,7 +49,7 @@ def _build_helper_names() -> dict[str, dict[str, str]]:
     gattacks = load_dbf_data(root_cfg.GATTACKS_DBF)
     atk_names = {}
     for a in gattacks:
-        aid = str(a.get("ATTACK_ID") or "").strip().upper()
+        aid = str(a.get("ATT_ID") or a.get("ATTACK_ID") or "").strip().upper()
         if not aid:
             continue
         aname = txt_map.get(str(a.get("NAME_TXT") or "").strip().upper(), "")
@@ -129,13 +129,33 @@ def _detect_delimiter(sample_text: str) -> str:
     return best if counts[best] > 0 else ";"
 
 
+def _looks_like_d2_id(val: str) -> bool:
+    s = str(val or "").lstrip("\ufeff").strip().upper()
+    return (len(s) == 10 and (s.startswith(("G000", "G001", "G002", "G003", "X000", "X001", "X002")) or (s[0] in ("G", "X") and s[1:4].isdigit() and s[6:].isdigit())))
+
+
+def _detect_table_by_id_prefix(first_id: str) -> str | None:
+    s = str(first_id or "").lstrip("\ufeff").strip().upper()
+    if "UU" in s[:6]:
+        return "GUNITS.DBF"
+    if "DU" in s[:6]:
+        return "GDYNUPGR.DBF"
+    if "AA" in s[:6]:
+        return "GATTACKS.DBF"
+    if "TG" in s[:6]:
+        return "TGLOBAL.DBF"
+    if "BB" in s[:6]:
+        return "GBUILD.DBF"
+    return None
+
+
 def _detect_target_table(headers_up: list[str], filename: str) -> str | None:
     hset = set(headers_up)
     if "UNIT_ID" in hset and ("HIT_POINT" in hset or "UNIT_CAT" in hset or "DYN_UPG1" in hset):
         return "GUNITS.DBF"
     if "UPGRADE_ID" in hset and "UNIT_ID" not in hset:
         return "GDYNUPGR.DBF"
-    if "ATTACK_ID" in hset and ("QTY_DAM" in hset or "CLASS" in hset or "SOURCE" in hset):
+    if ("ATT_ID" in hset or "ATTACK_ID" in hset) and ("QTY_DAM" in hset or "CLASS" in hset or "SOURCE" in hset):
         return "GATTACKS.DBF"
     if "TXT_ID" in hset and "TEXT" in hset:
         return "TGLOBAL.DBF"
@@ -188,7 +208,13 @@ def _coerce_dbf_value(raw_str: str, field_pack, sample_old_val=None):
 
     if ftype in ("N", "F"):
         val = float(s.replace(",", "."))
-        return int(round(val)) if fdec == 0 else round(val, fdec)
+        num_val = int(round(val)) if fdec == 0 else round(val, fdec)
+        int_digits = max(1, flen - (fdec + 1 if fdec > 0 else 0))
+        max_allowed = (10 ** int_digits) - 1
+        min_allowed = -((10 ** max(0, int_digits - 1)) - 1) if int_digits > 1 else 0
+        if num_val > max_allowed or num_val < min_allowed:
+            raise ValueError(f"значение {num_val} выходит за пределы поля DBF (допустимо {min_allowed}..{max_allowed})")
+        return num_val
 
     if ftype == "C":
         return s.encode("cp866", errors="replace")[:flen].decode("cp866", errors="ignore")
@@ -198,7 +224,18 @@ def _coerce_dbf_value(raw_str: str, field_pack, sample_old_val=None):
 def _values_equal(old_val, new_val, ftype: str) -> bool:
     if old_val is None and new_val is None:
         return True
-    if old_val is None or new_val is None:
+    # Если в CSV ячейка пустая (new_val is None), не перезаписываем существующие 0, False или пустые строки
+    if new_val is None:
+        if old_val is False or old_val == 0:
+            return True
+        if isinstance(old_val, str) and old_val.strip() == "":
+            return True
+        return False
+    if old_val is None:
+        if new_val is False or new_val == 0:
+            return True
+        if isinstance(new_val, str) and new_val.strip() == "":
+            return True
         return False
     if isinstance(old_val, bool) or isinstance(new_val, bool) or ftype == "L":
         old_b = (old_val is True) or (str(old_val).strip().upper() in ("T", "1", "TRUE", "Y"))
@@ -223,14 +260,28 @@ def process_csv_files(files_payload: list[dict], dry_run: bool = True) -> dict:
             continue
 
         rows = list(csv.reader(io.StringIO(text), delimiter=_detect_delimiter(text)))
-        if len(rows) < 2:
+        if not rows:
             errors.append(f"{fname}: в таблице нет строк данных.")
             continue
 
-        headers_up = [h.lstrip("\ufeff").strip().upper() for h in rows[0]]
-        target_dbf = _detect_target_table(headers_up, fname)
+        first_row_clean = [h.lstrip("\ufeff").strip().upper() for h in rows[0]]
+        headerless_mode = bool(first_row_clean and _looks_like_d2_id(first_row_clean[0]))
+
+        if headerless_mode:
+            target_dbf = _detect_table_by_id_prefix(first_row_clean[0]) or _detect_target_table([], fname)
+            data_rows = rows
+            start_line_num = 1
+        else:
+            if len(rows) < 2:
+                errors.append(f"{fname}: в таблице нет строк данных.")
+                continue
+            headers_up = first_row_clean
+            target_dbf = _detect_target_table(headers_up, fname)
+            data_rows = rows[1:]
+            start_line_num = 2
+
         if not target_dbf:
-            errors.append(f"{fname}: не удалось определить таблицу DBF по колонкам.")
+            errors.append(f"{fname}: не удалось определить таблицу DBF по колонкам или имени файла.")
             continue
 
         dbf_path = _resolve_dbf_path(target_dbf)
@@ -239,16 +290,22 @@ def process_csv_files(files_payload: list[dict], dry_run: bool = True) -> dict:
             continue
 
         key_col = SUPPORTED_TABLES[target_dbf]["key"]
-        if key_col not in headers_up:
-            errors.append(f"{fname}: отсутствует обязательная колонка {key_col}.")
-            continue
-
-        key_idx = headers_up.index(key_col)
         tbl = dbf.Table(str(dbf_path), codepage="cp866")
         tbl.open(mode=dbf.READ_ONLY)
         try:
             dbf_fields = {fn.upper(): tbl.field_info(fn) for fn in tbl.field_names}
             real_names = {fn.upper(): fn for fn in tbl.field_names}
+
+            if headerless_mode:
+                headers_up = [fn.upper() for fn in tbl.field_names]
+            elif target_dbf == "GATTACKS.DBF" and "ATT_ID" not in headers_up and "ATTACK_ID" in headers_up:
+                headers_up = ["ATT_ID" if h == "ATTACK_ID" else h for h in headers_up]
+
+            if key_col not in headers_up:
+                errors.append(f"{fname}: отсутствует обязательная колонка {key_col}.")
+                continue
+
+            key_idx = headers_up.index(key_col)
 
             existing_rows = {}
             for rec in tbl:
@@ -268,7 +325,7 @@ def process_csv_files(files_payload: list[dict], dry_run: bool = True) -> dict:
                 continue
 
             row_updates, changed_cols, missing_keys, cell_changes, diff_preview = {}, set(), [], 0, []
-            for r_num, csv_row in enumerate(rows[1:], start=2):
+            for r_num, csv_row in enumerate(data_rows, start=start_line_num):
                 if not csv_row or all(not c.strip() for c in csv_row):
                     continue
                 k_val = csv_row[key_idx].lstrip("\ufeff").strip().upper() if key_idx < len(csv_row) else ""
@@ -323,7 +380,7 @@ def process_csv_files(files_payload: list[dict], dry_run: bool = True) -> dict:
     summary_items = [
         {
             **{k: p[k] for k in ("filename", "target_dbf", "title", "updated_rows", "changed_cells", "changed_cols", "missing_keys_count", "missing_keys_sample", "diff_preview")},
-            "checked_rows": len(rows) - 1,
+            "checked_rows": len(data_rows),
             "checked_cols": len(col_mapping),
         }
         for p in parsed_plans
@@ -334,6 +391,35 @@ def process_csv_files(files_payload: list[dict], dry_run: bool = True) -> dict:
 
     if not active_plans:
         return {"ok": False, "message": "В загруженных CSV-файлах не обнаружено отличий от текущей базы игры."}
+
+    # Собираем все валидные TXT_ID из текущего Tglobal.dbf и загружаемого Tglobal.csv
+    known_txt_ids = set()
+    tglob_path = _resolve_dbf_path("TGLOBAL.DBF")
+    if tglob_path and tglob_path.exists():
+        for r in load_dbf_data(str(tglob_path)):
+            tid = str(r.get("TXT_ID") or "").strip().upper()
+            if tid:
+                known_txt_ids.add(tid)
+    for p in active_plans:
+        if p["target_dbf"] == "TGLOBAL.DBF":
+            known_txt_ids.update(p["row_updates"].keys())
+
+    if known_txt_ids:
+        txt_ref_cols = {"NAME_TXT", "DESC_TXT", "ABIL_TXT"}
+        for p in active_plans:
+            if p["target_dbf"] == "TGLOBAL.DBF":
+                continue
+            for k_val, patches in list(p["row_updates"].items()):
+                for col_name in list(patches.keys()):
+                    if col_name.upper() in txt_ref_cols:
+                        new_tid = str(patches[col_name] or "").strip().upper()
+                        if new_tid and new_tid not in ("X000000000", "G000000000") and new_tid not in known_txt_ids:
+                            del patches[col_name]
+                            errors.append(f"{p['filename']} ({k_val}.{col_name}): текст {new_tid} отсутствует в Tglobal.dbf — поле пропущено во избежание вылета.")
+            p["updated_rows"] = sum(1 for v in p["row_updates"].values() if v)
+        active_plans = [p for p in parsed_plans if p["updated_rows"] > 0]
+        if not active_plans:
+            return {"ok": False, "message": "Импорт отменён: все изменения ссылались на отсутствующие в Tglobal.dbf тексты.\n" + "\n".join(errors[:8]), "errors": errors}
 
     affected_files = sorted({p["dbf_rel_path"] for p in active_plans})
     tables_desc = ", ".join(f"{p['target_dbf']} ({p['updated_rows']} зап.)" for p in active_plans)

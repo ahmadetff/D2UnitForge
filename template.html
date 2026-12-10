@@ -3,6 +3,13 @@
 <head>
     <meta charset="UTF-8">
     <title>D2UnitForge(beta)</title>
+    <script src="/vendor/three.min.js"></script>
+    <script src="/vendor/GLTFLoader.js"></script>
+    <script>
+        if (window.THREE && typeof GLTFLoader === "function") {
+            window.THREE.GLTFLoader = GLTFLoader(window.THREE);
+        }
+    </script>
     <style>
         body {
             background-color: #0b0b0e; color: #e0e0e0; font-family: 'Segoe UI', Tahoma, sans-serif; 
@@ -196,7 +203,35 @@
         .details.active .details-content { transform: scale(1); }
         .details-left { flex: 1; display: flex; flex-direction: column; align-items: center; }
         .details-left img.portrait { width: 250px; height: 320px; object-fit: contain; filter: drop-shadow(0 0 15px rgba(0,0,0,0.9)); }
-        .details-left img.anim { width: 200px; height: 200px; object-fit: contain; image-rendering: pixelated; margin-top: -20px; }
+        .details-left img.anim { width: 200px; height: 200px; object-fit: contain; image-rendering: pixelated; margin-top: -20px; transition: filter 0.2s ease, transform 0.2s ease; }
+        .details-left img.anim.editable-anim { cursor: pointer; }
+        .details-left img.anim.editable-anim:hover {
+            filter: drop-shadow(0 0 6px #00ffcc) drop-shadow(0 0 14px rgba(0, 255, 204, 0.75));
+            transform: scale(1.04);
+        }
+        .anim-studio-tooltip {
+            position: absolute;
+            bottom: 8px;
+            left: 50%;
+            transform: translateX(-50%) translateY(4px);
+            background: rgba(12, 14, 20, 0.94);
+            color: #00ffcc;
+            border: 1px solid #00ffcc;
+            border-radius: 6px;
+            padding: 4px 10px;
+            font-size: 0.78em;
+            font-weight: bold;
+            white-space: nowrap;
+            pointer-events: none;
+            opacity: 0;
+            transition: opacity 0.18s ease, transform 0.18s ease;
+            box-shadow: 0 4px 14px rgba(0, 0, 0, 0.8);
+            z-index: 6;
+        }
+        #det-anim-container:hover .anim-studio-tooltip.visible {
+            opacity: 1;
+            transform: translateX(-50%) translateY(0);
+        }
         .details-right { flex: 2; display: flex; flex-direction: column; }
         .details-right h1 { color: #f1c40f; margin-top: 0; font-size: 2.5em; text-shadow: 2px 2px 4px #000; }
         .details-right .uid { color: #777; font-family: monospace; font-size: 1em; margin-bottom: 15px; }
@@ -463,13 +498,47 @@
         }
         img.portrait.editable-port {
             cursor: pointer;
-            border: 2px dashed rgba(241, 196, 15, 0.65);
-            border-radius: 8px;
-            transition: 0.2s;
+            transition: filter 0.2s ease, transform 0.2s ease;
         }
         img.portrait.editable-port:hover {
-            border-color: #f1c40f;
-            box-shadow: 0 0 18px rgba(241, 196, 15, 0.4);
+            filter: drop-shadow(0 0 6px #f1c40f) drop-shadow(0 0 14px rgba(241, 196, 15, 0.7));
+            transform: scale(1.03);
+        }
+        .port-studio-tooltip {
+            position: absolute;
+            bottom: 8px;
+            left: 50%;
+            transform: translateX(-50%) translateY(4px);
+            background: rgba(12, 14, 20, 0.94);
+            color: #f1c40f;
+            border: 1px solid #f1c40f;
+            border-radius: 6px;
+            padding: 4px 10px;
+            font-size: 0.78em;
+            font-weight: bold;
+            white-space: nowrap;
+            pointer-events: none;
+            opacity: 0;
+            transition: opacity 0.18s ease, transform 0.18s ease;
+            box-shadow: 0 4px 14px rgba(0, 0, 0, 0.8);
+            z-index: 6;
+        }
+        #det-portrait-wrap:hover .port-studio-tooltip.visible {
+            opacity: 1;
+            transform: translateX(-50%) translateY(0);
+        }
+        .port-tile.create-port-tile {
+            border: 2px dashed #f1c40f;
+            background: rgba(241, 196, 15, 0.06);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 132px;
+        }
+        .port-tile.create-port-tile:hover {
+            background: rgba(241, 196, 15, 0.16);
+            box-shadow: 0 0 14px rgba(241, 196, 15, 0.35);
         }
         .port-picker-overlay {
             position: fixed;
@@ -984,7 +1053,7 @@
             <button class="filter-btn active" data-role="ALL">Все</button>
             <button class="filter-btn" data-role="LEADER">Лидеры</button>
             <button class="filter-btn" data-role="SOLDIER">Солдаты</button>
-            <button class="filter-btn" id="btn-filter-custom" onclick="toggleCustomOnlyFilter()" title="Показать только созданных юнитов (G000UU9001+)">✨ Мои (9001+)</button>
+            <button class="filter-btn" id="btn-filter-custom" onclick="toggleCustomOnlyFilter()" title="Показать только юнитов, добавленных вами после создания нулевого бэкапа">✨ Добавленные</button>
         </div>
         <div class="filter-divider"></div>
         <div class="filter-group">
@@ -1017,16 +1086,17 @@
         <div class="details-content" style="align-items: flex-start;">
             <div class="details-columns-wrap">
                 <div class="details-left" style="flex: 1.1; text-align: center;">
-                    <div style="position:relative; display:inline-block;">
+                    <div id="det-portrait-wrap" style="position:relative; display:inline-block;">
                         <img id="det-portrait" class="portrait" src="" alt="Portrait">
-                        <button type="button" id="btn-open-portrait-studio" onclick="openPortraitStudio()" title="Загрузить свой портрет (PNG/JPG) с рамкой расы" style="display:none; position:absolute; bottom:10px; left:50%; transform:translateX(-50%); white-space:nowrap; background:rgba(15,15,22,0.92); color:#f1c40f; border:1px solid #f1c40f; border-radius:6px; padding:5px 12px; font-size:0.8em; font-weight:bold; cursor:pointer; box-shadow:0 2px 10px rgba(0,0,0,0.75); z-index:4;">🖼 Свой портрет</button>
+                        <div id="det-portrait-tooltip" class="port-studio-tooltip">🖼 Выбрать или загрузить портрет</div>
                     </div>
                     <div id="det-portrait-placeholder" class="portrait-placeholder">
                         <div class="plus-sign">+</div>
                         <div class="plus-text">Выбрать портрет</div>
                     </div>
-                    <div id="det-anim-container" style="display: none; margin-top: -15px;">
+                    <div id="det-anim-container" style="display: none; position: relative; margin-top: -15px;">
                         <img id="det-anim" class="anim" src="" alt="Animation">
+                        <div id="det-anim-tooltip" class="anim-studio-tooltip">⚔️ Редактор анимаций (Battle Studio)</div>
                     </div>
                     <h2 id="det-name" style="color: #f1c40f; margin: 12px 0 4px 0; font-size: 1.6em; text-shadow: 2px 2px 4px #000;"></h2>
                     <div id="det-uid" class="uid" style="margin-bottom: 10px;"></div>
@@ -1340,9 +1410,13 @@
 
                 let customOk = true;
                 if (filterCustomOnly) {
-                    const uidStr = String(u.id || '').trim().toUpperCase();
-                    const numTail = parseInt(uidStr.slice(-4), 10);
-                    customOk = uidStr.startsWith('G000UU') && !isNaN(numTail) && numTail >= 9001;
+                    if (typeof u.is_user_added === 'boolean') {
+                        customOk = u.is_user_added;
+                    } else {
+                        const uidStr = String(u.id || '').trim().toUpperCase();
+                        const numTail = parseInt(uidStr.slice(-4), 10);
+                        customOk = /^G\d{3}UU\d{4}$/.test(uidStr) && !isNaN(numTail) && numTail >= 9001;
+                    }
                 }
 
                 const textOk = !selectedSearch ||
@@ -2808,6 +2882,10 @@
                 isoEl.disabled = !isLeaderCat;
                 isoEl.style.opacity = isLeaderCat ? '1' : '0.45';
                 isoEl.title = isLeaderCat ? '' : 'Доступно только для категории «2 - Лидер/Герой»';
+                if (isLeaderCat && !currentOpenedUnit?.is_leader && isoEl.value) {
+                    draftAssets.iso = isoEl.value;
+                    dirtyAssets.iso = true;
+                }
             }
 
             if (branchEl) {
@@ -2918,10 +2996,26 @@
             document.getElementById('portrait-picker-modal').style.display = 'none';
         }
 
+        function openCustomPortraitFromPicker() {
+            closePortraitPicker();
+            if (typeof openPortraitStudio === 'function') {
+                openPortraitStudio();
+            }
+        }
+
         function renderPortraitGrid() {
             const grid = document.getElementById('port-picker-grid');
             const q = document.getElementById('port-picker-search').value.trim().toLowerCase();
             const wantSmall = getCurrentEditingIsSmall();
+            const canOpenCustom = Boolean(currentOpenedUnit && !currentOpenedUnit.is_create_template);
+
+            const customTile = canOpenCustom ? `
+                <div class="port-tile create-port-tile" onclick="openCustomPortraitFromPicker()" title="Загрузить своё изображение (PNG/JPG) и оформить его в рамке расы">
+                    <div style="font-size:2.8em; color:#f1c40f; line-height:1; margin-bottom:6px;">+</div>
+                    <div class="pt-name" style="color:#f1c40f; font-weight:bold; white-space:normal; line-height:1.25;">Свой портрет</div>
+                </div>
+            ` : '';
+
             const list = allUnits.filter(u => {
                 if (!u.portrait) return false;
                 const uSmall = (u.raw_dbf?.SIZE_SMALL !== false);
@@ -2946,7 +3040,7 @@
                 </div>
             `).join('');
 
-            grid.innerHTML = unitTiles + orphanTiles;
+            grid.innerHTML = customTile + unitTiles + orphanTiles;
         }
 
         function selectPortraitDonor(donorUid) {
@@ -2975,9 +3069,24 @@
             if (portPh) {
               portPh.onclick = openPortraitPicker;
             }
-            const btnPortStudioEdit = document.getElementById('btn-open-portrait-studio');
-            if (btnPortStudioEdit) {
-              btnPortStudioEdit.style.display = currentOpenedUnit.is_create_template ? 'none' : 'inline-block';
+            const portTipEdit = document.getElementById('det-portrait-tooltip');
+            if (portTipEdit) {
+              if (!currentOpenedUnit.is_create_template) portTipEdit.classList.add('visible');
+              else portTipEdit.classList.remove('visible');
+            }
+            const animImgEdit = document.getElementById('det-anim');
+            const animTipEdit = document.getElementById('det-anim-tooltip');
+            if (animImgEdit) {
+              if (!currentOpenedUnit.is_create_template) {
+                animImgEdit.classList.add('editable-anim');
+                animImgEdit.title = "Нажмите, чтобы открыть редактор 3D/2D анимаций, эффектов и звуков (Battle Studio)";
+                animImgEdit.onclick = openBattleStudio;
+                if (animTipEdit) animTipEdit.classList.add('visible');
+              } else {
+                animImgEdit.classList.remove('editable-anim');
+                animImgEdit.onclick = null;
+                if (animTipEdit) animTipEdit.classList.remove('visible');
+              }
             }
 
             const isNewTemplate = Boolean(currentOpenedUnit.is_create_template);
@@ -3027,8 +3136,16 @@
             pendingCapitalContext = null;
             const portImg = document.getElementById('det-portrait');
             if (portImg) { portImg.classList.remove('editable-port'); portImg.onclick = null; }
-            const btnPortStudioCancel = document.getElementById('btn-open-portrait-studio');
-            if (btnPortStudioCancel) btnPortStudioCancel.style.display = 'none';
+            const portTipCancel = document.getElementById('det-portrait-tooltip');
+            if (portTipCancel) portTipCancel.classList.remove('visible');
+            const animImgCancel = document.getElementById('det-anim');
+            const animTipCancel = document.getElementById('det-anim-tooltip');
+            if (animImgCancel) {
+              animImgCancel.classList.remove('editable-anim');
+              animImgCancel.removeAttribute('title');
+              animImgCancel.onclick = null;
+            }
+            if (animTipCancel) animTipCancel.classList.remove('visible');
             syncEditLayoutPosition();
             document.querySelector('.details-content').classList.remove('adv-wide');
             document.getElementById('det-adv-left').innerHTML = '';
@@ -3319,8 +3436,8 @@
 
             const btnDel = document.getElementById('btn-delete-unit');
             if (btnDel) {
-                const m = /^G000UU(\d{4})$/i.exec(unit.id || '');
-                const canDelete = Boolean(!unit.is_create_template && m && parseInt(m[1], 10) >= 9001);
+                const m = /^G\d{3}UU(\d{4})$/i.exec(unit.id || '');
+                const canDelete = Boolean(!unit.is_create_template && (typeof unit.is_user_added === 'boolean' ? unit.is_user_added : (m && parseInt(m[1], 10) >= 9001)));
                 btnDel.style.display = canDelete ? 'inline-block' : 'none';
             }
             currentOpenedUnit = unit;
@@ -3330,8 +3447,16 @@
 
             const portImg = document.getElementById('det-portrait');
             const portPlaceholder = document.getElementById('det-portrait-placeholder');
-            const btnPortStudio = document.getElementById('btn-open-portrait-studio');
-            if (btnPortStudio) btnPortStudio.style.display = "none";
+            const portTipReset = document.getElementById('det-portrait-tooltip');
+            if (portTipReset) portTipReset.classList.remove('visible');
+            const animImgReset = document.getElementById('det-anim');
+            const animTipReset = document.getElementById('det-anim-tooltip');
+            if (animImgReset) {
+              animImgReset.classList.remove('editable-anim');
+              animImgReset.removeAttribute('title');
+              animImgReset.onclick = null;
+            }
+            if (animTipReset) animTipReset.classList.remove('visible');
             if (unit.is_create_template) {
                 portImg.style.display = "none";
                 portPlaceholder.style.display = "flex";
@@ -3562,6 +3687,66 @@
             });
         }
 
+        function uiPrompt(message, defaultValue = '', title = 'Введите значение', options = {}) {
+            return new Promise((resolve) => {
+                const modal = document.getElementById('custom-dialog-modal');
+                const box = document.getElementById('custom-dialog-box');
+                const titleEl = document.getElementById('custom-dialog-title');
+                const msgEl = document.getElementById('custom-dialog-msg');
+                const btnsEl = document.getElementById('custom-dialog-btns');
+
+                const accent = options.accent || '#f1c40f';
+                box.style.borderColor = accent;
+                titleEl.style.color = accent;
+                titleEl.innerText = title;
+                msgEl.innerHTML = '';
+
+                const textDiv = document.createElement('div');
+                textDiv.style.marginBottom = '10px';
+                textDiv.innerText = String(message ?? '');
+                msgEl.appendChild(textDiv);
+
+                const inp = document.createElement('input');
+                inp.type = 'text';
+                inp.className = 'u-edit-input';
+                inp.value = String(defaultValue ?? '');
+                if (options.maxLength) inp.maxLength = Number(options.maxLength);
+                if (options.placeholder) inp.placeholder = options.placeholder;
+                inp.style.cssText = `width:100%; box-sizing:border-box; padding:8px 10px; font-size:0.98em; text-align:center; border-color:${accent};${options.uppercase ? ' text-transform:uppercase;' : ''}`;
+                msgEl.appendChild(inp);
+
+                btnsEl.innerHTML = '';
+                const finish = (val) => {
+                    modal.style.display = 'none';
+                    document.removeEventListener('keydown', onKey);
+                    resolve(val);
+                };
+                const onKey = (e) => {
+                    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(null); }
+                    else if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); finish(inp.value); }
+                };
+
+                const btnOk = document.createElement('button');
+                btnOk.className = 'btn-back';
+                btnOk.style.cssText = `margin-top:0; flex:1; border-color:${accent}; color:${accent}; background:rgba(241, 196, 15, 0.14); text-align:center; font-weight:bold;`;
+                btnOk.innerText = '✔ Подтвердить';
+                btnOk.onclick = () => finish(inp.value);
+
+                const btnCancel = document.createElement('button');
+                btnCancel.className = 'btn-back';
+                btnCancel.style.cssText = 'margin-top:0; flex:1; text-align:center;';
+                btnCancel.innerText = 'Отмена';
+                btnCancel.onclick = () => finish(null);
+
+                btnsEl.appendChild(btnOk);
+                btnsEl.appendChild(btnCancel);
+
+                modal.style.cssText = 'position:fixed; inset:0; background:rgba(5,5,10,0.88); z-index:10500; display:flex; justify-content:center; align-items:center; backdrop-filter:blur(5px);';
+                document.addEventListener('keydown', onKey, true);
+                setTimeout(() => { inp.focus(); inp.select(); }, 20);
+            });
+        }
+
         let busyPollTimer = null;
 
         function showBusyOverlay(defaultTitle = "Обработка файлов игры...") {
@@ -3789,6 +3974,87 @@
                 openDetails(found);
             } else {
                 await uiAlert(`Юнит ${uid} не найден в текущем кэше.`);
+            }
+        }
+
+        async function runRepairRedetach() {
+            const ok = await uiConfirm(
+                "Повторить авто-детач (фикс звуков и анимаций)?\n\n" +
+                "• Баланс, статы, атаки, тексты и новые юниты (9001+) НЕ будут затронуты.\n" +
+                "• Восстановятся только исходные BASE_UNIT, звуки (Battle.wdt / Midgard.wdb) и анимации (BatUnits.ff / ISOUnit.ff) из эталонного бэкапа, после чего заново выполнится исправленное разделение.\n" +
+                "• Перед запуском автоматически создастся страховочный бэкап.",
+                "Повторный авто-детач (фикс)",
+                false
+            );
+            if (!ok) return;
+
+            showBusyOverlay("Выполняется повторный авто-детач (фикс звуков и анимаций)...");
+            try {
+                const resp = await fetch('/api/repair_detach', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: '{}'
+                });
+                const res = await resp.json();
+                if (!res.ok) {
+                    await uiAlert("Ошибка повторного авто-детача: " + (res.message || res.error || "неизвестная ошибка"));
+                    return;
+                }
+                const info = res.result || {};
+                await reloadCatalogData();
+                await uiAlert(
+                    `✅ Повторный авто-детач успешно выполнен!\n\n` +
+                    `Эталон: ${info.ref_backup || '0001_PRE_AUTODETACH'}\n` +
+                    `Восстановлено связей BASE_UNIT: ${info.repaired_base_units || 0}\n` +
+                    `Отвязано юнитов: ${info.detached || 0}`,
+                    "Ремонт детача завершён"
+                );
+                await openDbValidator();
+            } catch (e) {
+                await uiAlert("Ошибка связи с сервером: " + e);
+            } finally {
+                hideBusyOverlay();
+            }
+        }
+
+        async function runRebuildArchives() {
+            const ok = await uiConfirm(
+                "Выполнить дефрагментацию и оптимизацию архивов (.ff / .wdt / .wdb)?\n\n" +
+                "• Из контейнеров MQDB удалятся все помеченные на удаление блоки.\n" +
+                "• Дефрагментируется атлас портретов Events.ff (-IMAGES.OPT) и уменьшится размер файлов.\n" +
+                "• Перед запуском автоматически создастся резервная копия.",
+                "Дефрагментация архивов",
+                false
+            );
+            if (!ok) return;
+
+            showBusyOverlay("Пересборка и дефрагментация архивов игры...");
+            try {
+                const resp = await fetch('/api/rebuild_archives', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: '{}'
+                });
+                const res = await resp.json();
+                if (!res.ok) {
+                    await uiAlert("Ошибка пересборки архивов: " + (res.message || "неизвестная ошибка"));
+                    return;
+                }
+                const rows = (res.results || []).map(r =>
+                    r.ok
+                        ? `• ${r.file}: ${r.before_mb} МБ → ${r.after_mb} МБ (освобождено ${r.saved_mb} МБ)`
+                        : `• ${r.file}: ${r.message}`
+                ).join('\n');
+                await reloadCatalogData();
+                await uiAlert(
+                    `✅ Архивы успешно пересобраны начисто!\nБэкап: ${res.backup || 'создан'}\n\n${rows}`,
+                    "Дефрагментация завершена"
+                );
+                await openDbValidator();
+            } catch (e) {
+                await uiAlert("Ошибка связи с сервером: " + e);
+            } finally {
+                hideBusyOverlay();
             }
         }
 
@@ -4219,9 +4485,13 @@
 
 <div class="save-choice-overlay" id="db-validator-modal" style="z-index: 265;" onclick="if(event.target===this) closeDbValidator()">
     <div class="save-choice-box" style="width: 720px; max-height: 85vh;">
-        <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #2c2c38; padding-bottom:10px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; border-bottom:1px solid #2c2c38; padding-bottom:10px; flex-wrap:wrap;">
             <span style="color:#f1c40f; font-weight:bold; font-size:1.15em;">🩺 Валидатор целостности базы Disciples 2</span>
-            <button class="btn-back" style="margin-top:0; padding:4px 10px;" onclick="closeDbValidator()">✕</button>
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <button type="button" class="btn-back" style="margin-top:0; padding:4px 10px; font-size:0.84em; border-color:#2ecc71; color:#2ecc71; background:rgba(46,204,113,0.14);" onclick="runRebuildArchives()" title="Оптимизировать и дефрагментировать Events.ff, Faces.ff, BatUnits.ff, ISOUnit.ff, Battle.wdt и Midgard.wdb: очистить удалённые записи, сжать атлас портретов и уменьшить размер архивов">🗜 Пересобрать архивы</button>
+                <button type="button" class="btn-back" style="margin-top:0; padding:4px 10px; font-size:0.84em; border-color:#f1c40f; color:#f1c40f; background:rgba(241,196,15,0.14);" onclick="runRepairRedetach()" title="Восстановить BASE_UNIT, звуки и анимации из эталонного бэкапа (не трогая статы, тексты и новых юнитов 9001+) и перезапустить авто-детач">🔧 Повторить авто-детач (фикс)</button>
+                <button class="btn-back" style="margin-top:0; padding:4px 10px;" onclick="closeDbValidator()">✕</button>
+            </div>
         </div>
         <div id="db-validator-summary" style="display:flex; gap:12px; align-items:center; flex-wrap:wrap; font-size:0.92em;"></div>
         <div id="db-validator-list" style="display:flex; flex-direction:column; gap:8px; overflow-y:auto; max-height:56vh; padding-right:4px;"></div>
@@ -4397,5 +4667,7 @@ async function applyCsvImport() {
 }
 </script>
 <script src="/portrait_studio.js"></script>
+<script src="/battle_studio.js?v=3"></script>
+<script src="/themes.js"></script>
 </body>
 </html>

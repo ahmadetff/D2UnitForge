@@ -128,13 +128,15 @@ class MqdbBase:
 
     def write_mqdb(self, out_path: Path):
         self.rebuild_index_and_header()
-        out_buf = bytearray(self.header)
-        for rec in self.record_list:
-            out_buf += b'MQRC' + struct.pack(
-                '<iiiiii', rec['unk1'], rec['id'], rec['size'],
-                rec['real_size'], rec['is_not_deleted'], rec['magic']
-            ) + rec['raw_block']
-        out_path.write_bytes(out_buf)
+        with open(out_path, 'wb') as f:
+            f.write(self.header)
+            for rec in self.record_list:
+                f.write(b'MQRC')
+                f.write(struct.pack(
+                    '<iiiiii', rec['unk1'], rec['id'], rec['size'],
+                    rec['real_size'], rec['is_not_deleted'], rec['magic']
+                ))
+                f.write(rec['raw_block'])
 class BattleWdtHandler(MqdbBase):
     """Обработчик Battle.wdt (боевые звуки и звук передвижения по карте)."""
 
@@ -264,7 +266,7 @@ class BattleWdtHandler(MqdbBase):
             self._relocate_file("LSTIDS.DAT", bytes(ids_buf))
 
         dir_buf = bytearray(struct.pack('<i', len(self.files)))
-        for fname, rec_id in self.files.items():
+        for fname, rec_id in sorted(self.files.items(), key=itemgetter(0)):
             dir_buf += pack_fixed_string(fname, 256) + struct.pack('<i', rec_id)
 
         dir_rec = self.active_records[REC_FF_CAT_ID]

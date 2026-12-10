@@ -308,28 +308,95 @@ def run_detach_all_base_units(game_dir: str, dry_run: bool = False):
     bt_own_keys = {_uid_key(u) for u in bt_exact}
     is_own_keys = {_uid_key(u) for u in is_exact}
     wb_file_prefs = {e["name"].upper()[:10] for e in wdb.entries if len(e["name"]) >= 10} if wdb else set()
+    wb_own_keys = {_uid_key(u) for u in wb_file_prefs}
+
+    # Индексируем все ID по хвосту UUxxxx (для связки любых префиксов G000 / G001 / G070 и т.д.)
+    all_uids_by_tail: dict[str, list[str]] = {}
+    for src_pool in (
+        unit_by_id.keys(),
+        (wdt.units.keys() if wdt else ()),
+        wb_file_prefs,
+        ev_exact,
+        fc_exact,
+        bt_exact,
+        is_exact,
+    ):
+        for raw_u in src_pool:
+            u_up = str(raw_u or "").strip().upper()
+            if len(u_up) >= 10 and u_up != "G000000000":
+                tail_k = _uid_key(u_up)
+                lst_t = all_uids_by_tail.setdefault(tail_k, [])
+                if u_up not in lst_t:
+                    lst_t.append(u_up)
+
+    units_by_exact_name: dict[str, list[str]] = {}
+    for u_code, u_row in unit_by_id.items():
+        if not u_code or u_code == "G000000000":
+            continue
+        raw_nm = txt_by_id.get(clean_id(u_row.get("NAME_TXT")).upper(), "").strip()
+        if raw_nm and not raw_nm.lower().startswith("unknown"):
+            units_by_exact_name.setdefault(raw_nm.lower(), []).append(u_code)
+
+    # Расширяем словарь обработки также на парные G000UUxxxx без звуков, если в Battle.wdt есть G001UUxxxx / G070UUxxxx
+    work_uids: dict[str, str] = dict(base_unit_dict)
+    if wdt:
+        for u_code in list(unit_by_id.keys()):
+            if u_code in work_uids or not u_code or u_code == "G000000000":
+                continue
+            ue_cur = wdt.units.get(u_code)
+            has_cur = bool(ue_cur and any(str(ue_cur.get(k) or "").strip() for k in ("attack_list", "hit1_list", "hit2_list", "damaged_list", "walk_list")))
+            if not has_cur:
+                sibs = [s for s in all_uids_by_tail.get(_uid_key(u_code), []) if s != u_code and s in wdt.units]
+                if sibs:
+                    work_uids[u_code] = sibs[0]
 
     tasks = []
-    for uid, base_u in base_unit_dict.items():
+    for uid, base_u in work_uids.items():
         row = unit_by_id[uid]
         uname = txt_by_id.get(clean_id(row.get("NAME_TXT")).upper(), uid)
         is_leader = (int(row.get("UNIT_CAT") or 0) == 2)
 
         chain = _build_chain(base_u, unit_by_id)
+
+        # Приоритет 1: тот же хвост UUxxxx под любым префиксом мода (G000 <-> G001 <-> G070 и т.д.)
+        for base_item in list([uid] + chain):
+            for sib_u in all_uids_by_tail.get(_uid_key(base_item), []):
+                if sib_u != uid and sib_u not in chain:
+                    chain.append(sib_u)
+
+        # Приоритет 2: 100% точное совпадение полного имени в Tglobal.dbf (например, Сквайр 0001 <-> 5201)
+        exact_key = uname.strip().lower()
+        if exact_key and not exact_key.startswith("unknown"):
+            for twin_u in units_by_exact_name.get(exact_key, []):
+                if twin_u != uid and twin_u not in chain:
+                    chain.append(twin_u)
+                    for sib_u in all_uids_by_tail.get(_uid_key(twin_u), []):
+                        if sib_u != uid and sib_u not in chain:
+                            chain.append(sib_u)
+                    for sub_b in _build_chain(twin_u, unit_by_id):
+                        if sub_b != uid and sub_b not in chain:
+                            chain.append(sub_b)
+
         cands = [c for c in chain if c != uid]
 
-        # Проверяем наличие ИМЕННО точного ID (G070UU0002), чтобы не спутать с ванильным G000UU0002!
+        # Проверяем наличие ИМЕННО точного ID, чтобы не спутать с базовым префиксом!
         ev_own = uid in ev_exact
         fc_own = uid in fc_exact
         bt_own = uid in bt_exact
         is_own = uid in is_exact
 
+        def _has_valid_wdt_sounds(u_code: str) -> bool:
+            if not wdt or u_code not in wdt.units:
+                return False
+            ue = wdt.units[u_code]
+            return any(str(ue.get(k) or "").strip() for k in ("attack_list", "hit1_list", "hit2_list", "damaged_list", "walk_list"))
+
         ev_d = "" if ev_own else next((c for c in cands if c in ev_exact or _uid_key(c) in ev_own_keys), "")
         fc_d = "" if fc_own else next((c for c in cands if c in fc_exact or _uid_key(c) in fc_own_keys), "")
         bt_d = "" if bt_own else next((c for c in cands if c in bt_exact or _uid_key(c) in bt_own_keys), "")
         is_d = "" if is_own else (next((c for c in cands if c in is_exact or _uid_key(c) in is_own_keys), "") if is_leader else "")
-        wd_d = "" if (wdt and uid in wdt.units) else next((c for c in cands if wdt and c in wdt.units), "")
-        wb_d = "" if (uid in wb_file_prefs) else (next((c for c in cands if c in wb_file_prefs), "") if is_leader else "")
+        wd_d = "" if _has_valid_wdt_sounds(uid) else next((c for c in cands if _has_valid_wdt_sounds(c)), "")
+        wb_d = "" if (uid in wb_file_prefs) else (next((c for c in cands if c in wb_file_prefs or _uid_key(c) in wb_own_keys), "") if is_leader else "")
 
         tasks.append({
             "uid": uid,
@@ -540,7 +607,7 @@ def run_detach_all_base_units(game_dir: str, dry_run: bool = False):
             p10 = up_n[:10]
             if p10 not in all_targets:
                 records.append((up_n, bytes(idx_data[start:p])))
-            if p10 in donor_to_targets:
+            if p10 in donor_to_targets and fid == 0xFFFFFFFF:
                 g_ptr = anim_off
                 g_count = cue.read_u32(anims_buf, g_ptr)
                 g_ptr += 4
@@ -590,18 +657,27 @@ def run_detach_all_base_units(game_dir: str, dry_run: bool = False):
                 wdt.clone_unit(t["wdt"], t["uid"], fallback_donors=t["chain"])
             u_entry = wdt.units.get(t["uid"])
             if u_entry:
+                # Сначала добираем недостающие слоты и кадры удара по цепочке BASE_UNIT
+                for cand in t["chain"]:
+                    c_entry = wdt.units.get(cand)
+                    if not c_entry:
+                        continue
+                    for col in ("attack_list", "hit1_list", "hit2_list", "damaged_list", "walk_list"):
+                        if not str(u_entry.get(col) or "").strip() and str(c_entry.get(col) or "").strip():
+                            u_entry[col] = c_entry[col]
+                    if int(u_entry.get("begin_atk") or 0) == 0 and int(c_entry.get("begin_atk") or 0) > 0:
+                        u_entry["begin_atk"] = c_entry["begin_atk"]
+                        u_entry["end_atk"] = c_entry["end_atk"]
+                    if int(u_entry.get("begin_hit") or 0) == 0 and int(c_entry.get("begin_hit") or 0) > 0:
+                        u_entry["begin_hit"] = c_entry["begin_hit"]
+                        u_entry["end_hit"] = c_entry["end_hit"]
+
                 req = ("attack_list", "hit1_list", "hit2_list", "damaged_list") if t["is_leader"] else ("attack_list", "hit1_list", "hit2_list")
-                first = next((u_entry[c] for c in req if u_entry.get(c)), "")
+                first = next((u_entry[c] for c in req if str(u_entry.get(c) or "").strip()), "")
                 if first:
                     for col in req:
-                        if not u_entry.get(col):
+                        if not str(u_entry.get(col) or "").strip():
                             u_entry[col] = first
-                if t["is_leader"] and not u_entry.get("walk_list"):
-                    for cand in t["chain"]:
-                        w_val = (wdt.units.get(cand) or {}).get("walk_list", "")
-                        if w_val:
-                            u_entry["walk_list"] = w_val
-                            break
         _save_wdt_clean(wdt, wdt_path)
         print(f"[Battle.wdt] Обновлено юнитов: {len(tasks)}")
 
@@ -627,10 +703,165 @@ def run_detach_all_base_units(game_dir: str, dry_run: bool = False):
     return {"detached": len(target_set), "backup_created": bool(b_dir)}
 
 
+def run_repair_and_redetach(game_dir: str) -> dict:
+    """
+    Восстанавливает BASE_UNIT из эталонного бэкапа (0001_PRE_AUTODETACH или 0000_INITIAL_ZERO),
+    не затрагивая никакие другие поля DBF, возвращает исходные BatUnits.ff, ISOUnit.ff, Battle.wdt, Midgard.wdb
+    с сохранением добавленных позже юнитов (например, G000UU9001+) и перезапускает исправленный авто-детач.
+    """
+    root = Path(game_dir).resolve()
+    root_cfg.init_paths(str(root))
+    backups_dir = root / "D2UnitForge_Backups"
+
+    ref_dir = None
+    for cand_name in ("0001_PRE_AUTODETACH", "0000_INITIAL_ZERO"):
+        p = backups_dir / cand_name
+        if (p / "Globals" / "Gunits.dbf").exists():
+            ref_dir = p
+            break
+    if not ref_dir:
+        raise RuntimeError("Не найден эталонный бэкап (0001_PRE_AUTODETACH или 0000_INITIAL_ZERO).")
+
+    print(f"[REPAIR] Используется эталон: {ref_dir.name}")
+    root_cfg.make_snapshot(
+        "Перед повторным авто-детачем (фикс)",
+        f"Автоснимок перед восстановлением BASE_UNIT и звуков/анимаций из {ref_dir.name}",
+    )
+
+    ref_gunits = ref_dir / "Globals" / "Gunits.dbf"
+    cur_gunits = root / "Globals" / "Gunits.dbf"
+    if not cur_gunits.exists():
+        raise RuntimeError(f"Не найден файл {cur_gunits}")
+
+    # 1. Читаем эталонные BASE_UNIT
+    ref_rows = load_dbf_data(str(ref_gunits))
+    ref_base_map: dict[str, str] = {}
+    for r in ref_rows:
+        uid = clean_id(r.get("UNIT_ID")).upper()
+        bu = clean_id(r.get("BASE_UNIT")).upper()
+        if uid and uid != "G000000000" and bu and bu != "G000000000" and bu != uid:
+            ref_base_map[uid] = bu
+
+    # 2. Восстанавливаем ТОЛЬКО поле BASE_UNIT в текущем Gunits.dbf (не трогая остальные поля)
+    restored_dbf_cnt = 0
+    t_units = dbf.Table(str(cur_gunits), codepage="cp866")
+    t_units.open(mode=dbf.READ_WRITE)
+    for rec in t_units:
+        if dbf.is_deleted(rec):
+            continue
+        uid_up = str(rec["UNIT_ID"]).strip().upper()
+        cur_bu = str(rec["BASE_UNIT"]).strip().upper()
+        if uid_up in ref_base_map and (not cur_bu or cur_bu == "G000000000"):
+            dbf.write(rec, BASE_UNIT=ref_base_map[uid_up].lower())
+            restored_dbf_cnt += 1
+    t_units.close()
+    root_cfg.ensure_dbf_integrity(str(cur_gunits))
+    print(f"[REPAIR] Восстановлено BASE_UNIT в Gunits.dbf: {restored_dbf_cnt}")
+
+    # 3. Определяем ID юнитов, добавленных пользователем после эталона (например, G000UU9001+)
+    ref_uid_set = {clean_id(r.get("UNIT_ID")).upper() for r in ref_rows if clean_id(r.get("UNIT_ID"))}
+    cur_rows = load_dbf_data(str(cur_gunits))
+    custom_uids = {
+        clean_id(r.get("UNIT_ID")).upper()
+        for r in cur_rows
+        if clean_id(r.get("UNIT_ID")) and clean_id(r.get("UNIT_ID")).upper() not in ref_uid_set
+    }
+    if custom_uids:
+        print(f"[REPAIR] Обнаружены новые юниты пользователя (будут сохранены): {sorted(custom_uids)}")
+
+    # 4. Восстанавливаем исходные звуки и анимации из эталона с переносом новых юнитов пользователя
+    ref_wdt_p = ref_dir / "Sounds" / "Battle.wdt"
+    cur_wdt_p = root / "Sounds" / "Battle.wdt"
+    if ref_wdt_p.exists() and cur_wdt_p.exists():
+        cur_wdt = cue.BattleWdtHandler(cur_wdt_p)
+        ref_wdt = cue.BattleWdtHandler(ref_wdt_p)
+        for cu in custom_uids:
+            if cu in cur_wdt.units and cu not in ref_wdt.units:
+                ref_wdt.units[cu] = dict(cur_wdt.units[cu])
+        _save_wdt_clean(ref_wdt, cur_wdt_p)
+        print("[REPAIR] Battle.wdt восстановлен из эталона.")
+
+    ref_wdb_p = ref_dir / "Sounds" / "Midgard.wdb"
+    cur_wdb_p = root / "Sounds" / "Midgard.wdb"
+    if ref_wdb_p.exists() and cur_wdb_p.exists():
+        cur_wdb = cue.MidgardWdbHandler(cur_wdb_p)
+        ref_wdb = cue.MidgardWdbHandler(ref_wdb_p)
+        ref_names = {e["name"].strip().upper() for e in ref_wdb.entries}
+        max_wdb_id = max(ref_wdb.all_records.keys()) if ref_wdb.all_records else 1
+        for e in cur_wdb.entries:
+            nm_up = e["name"].strip().upper()
+            if nm_up not in ref_names and any(nm_up.startswith(cu) for cu in custom_uids):
+                src_r = cur_wdb.active_records.get(e["rec_id"])
+                if src_r:
+                    max_wdb_id += 1
+                    raw_b = bytes(src_r["raw_block"][:src_r["size"]])
+                    new_r = {
+                        "unk1": 0, "id": max_wdb_id, "size": len(raw_b), "real_size": len(raw_b),
+                        "is_not_deleted": 1, "magic": 0, "raw_block": bytearray(raw_b)
+                    }
+                    ref_wdb.record_list.append(new_r)
+                    ref_wdb.active_records[max_wdb_id] = new_r
+                    ref_wdb.all_records[max_wdb_id] = new_r
+                    ref_wdb.entries.append({"rec_id": max_wdb_id, "name": e["name"], "raw_name": e["raw_name"]})
+        _save_wdb_clean(ref_wdb, cur_wdb_p)
+        print("[REPAIR] Midgard.wdb восстановлен из эталона.")
+
+    for ff_name in ("BatUnits.ff", "ISOUnit.ff"):
+        ref_ff_p = ref_dir / "Imgs" / ff_name
+        cur_ff_p = root / "Imgs" / ff_name
+        if ref_ff_p.exists() and cur_ff_p.exists():
+            if not custom_uids:
+                cur_ff_p.write_bytes(ref_ff_p.read_bytes())
+                print(f"[REPAIR] {ff_name} восстановлен из эталона.")
+            else:
+                cur_ff = cue.GraphicsFfHandler(cur_ff_p)
+                ref_ff = cue.GraphicsFfHandler(ref_ff_p)
+                has_custom_in_ff = any(
+                    any(fn.startswith(cu) for cu in custom_uids)
+                    for fn in cur_ff.files
+                )
+                if not has_custom_in_ff:
+                    cur_ff_p.write_bytes(ref_ff_p.read_bytes())
+                    print(f"[REPAIR] {ff_name} восстановлен из эталона.")
+                else:
+                    # Переносим ресурсы новых юнитов из текущего архива в эталонный
+                    max_fid = max(ref_ff.all_records.keys()) if ref_ff.all_records else 1
+                    fid_map: dict[int, int] = {}
+                    for fn, old_fid in cur_ff.files.items():
+                        if any(fn.startswith(cu) for cu in custom_uids) and fn not in ref_ff.files:
+                            if old_fid not in fid_map:
+                                src_r = cur_ff.active_records.get(old_fid)
+                                if src_r:
+                                    max_fid += 1
+                                    raw_b = bytes(src_r["raw_block"][:src_r["size"]])
+                                    new_r = {
+                                        "unk1": 0, "id": max_fid, "size": len(raw_b), "real_size": len(raw_b),
+                                        "is_not_deleted": 1, "magic": 0, "raw_block": bytearray(raw_b)
+                                    }
+                                    ref_ff.record_list.append(new_r)
+                                    ref_ff.active_records[max_fid] = new_r
+                                    ref_ff.all_records[max_fid] = new_r
+                                    fid_map[old_fid] = max_fid
+                            if old_fid in fid_map:
+                                ref_ff.files[fn] = fid_map[old_fid]
+                    _save_ff_clean(ref_ff, cur_ff_p)
+                    print(f"[REPAIR] {ff_name} восстановлен из эталона с сохранением новых юнитов.")
+
+    # 5. Запускаем исправленный авто-детач
+    res = run_detach_all_base_units(str(root), dry_run=False) or {}
+    res["repaired_base_units"] = restored_dbf_cnt
+    res["ref_backup"] = ref_dir.name
+    return res
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Пакетная отвязка BASE_UNIT с сортировкой индексов как в D2ResExplorer.")
     parser.add_argument("--game-dir", default=root_cfg.GAME_DIR, help="Путь к папке Disciples 2")
     parser.add_argument("--dry-run", action="store_true", help="Предпросмотр плана")
+    parser.add_argument("--repair", action="store_true", help="Восстановить BASE_UNIT и звуки/анимации из эталона и перепрогнать детач")
     args = parser.parse_args()
 
-    run_detach_all_base_units(args.game_dir, dry_run=args.dry_run)
+    if args.repair:
+        run_repair_and_redetach(args.game_dir)
+    else:
+        run_detach_all_base_units(args.game_dir, dry_run=args.dry_run)

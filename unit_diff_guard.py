@@ -234,18 +234,21 @@ def build_overwrite_diff_plan(
         cur_bat = str(cur_raw.get("bat_donor") or base_up).upper()
         cur_snd = str(cur_raw.get("voice_donor") or src_up).upper()
 
+        was_ldr = int(src_row.get("UNIT_CAT") or 0) == 2
+        now_ldr = int((adv_dbf.get("UNIT_CAT") if adv_dbf and "UNIT_CAT" in adv_dbf else src_row.get("UNIT_CAT")) or 0) == 2
+        became_leader = (not was_ldr) and now_ldr
+
         resolved = {}
         if callable(resolve_donors_fn):
             try:
-                is_ldr = int(src_row.get("UNIT_CAT") or 0) == 2
                 resolved = resolve_donors_fn(
-                    gunits_rows, src_up, base_up, is_leader=is_ldr, race_id=clean_id(src_row.get("RACE_ID")).upper()
+                    gunits_rows, src_up, base_up, is_leader=now_ldr, race_id=clean_id(src_row.get("RACE_ID")).upper()
                 ) or {}
             except Exception:
                 resolved = {}
 
         defaults_by_key = {
-            "iso": {src_up, base_up, cur_bat, cur_port, str(resolved.get("iso") or "").upper()},
+            "iso": set() if became_leader else {src_up, base_up, cur_bat, cur_port, str(resolved.get("iso") or "").upper()},
             "battle": {src_up, base_up, cur_bat, str(resolved.get("battle") or "").upper()},
             "face": {src_up, base_up, cur_port, str(resolved.get("face") or "").upper()},
             "sound": {src_up, base_up, cur_snd, str(resolved.get("sound_wdt") or "").upper(), str(resolved.get("sound_wdb") or "").upper(), ""},

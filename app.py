@@ -23,10 +23,12 @@ import custom_immunities
 import custom_unit_modifs
 import custom_attack_params
 import portrait_studio
+import battle_studio
 import csv_sync
 import updater
 import unit_diff_guard
 import batch_detach
+import mqrc_rebuilder
 
 from parsers import (
     OnTheFlyResourceManager,
@@ -311,6 +313,7 @@ def build_units_metadata():
             if a_id and a_id != "G000000000":
                 attack_to_unit.setdefault(a_id, u_id)
 
+    zero_vanilla_ids = _get_zero_vanilla_ids()
     units_data = []
     for unit in units_sorted:
         uid = clean_id(unit.get("UNIT_ID")).upper()
@@ -501,6 +504,7 @@ def build_units_metadata():
             "desc": txt_map.get(desc_ref, "Описание отсутствует."),
             "race": clean_id(unit.get("RACE_ID")).upper(),
             "is_leader": is_leader,
+            "is_user_added": (bool(zero_vanilla_ids) and uid.lower() not in zero_vanilla_ids),
             "portrait": f"/api/portrait/{port_key}" if port_key else "",
             "battle_anim": f"/api/battle/{bat_key}" if bat_key else "",
             "voice": f"/api/voice/{uid}" if uid in RES.voices_raw else "",
@@ -530,6 +534,138 @@ def build_units_metadata():
 
     UNITS_CACHE = units_data
     print(f"Готово! Проиндексировано юнитов: {len(UNITS_CACHE)}")
+
+
+def extract_race_themes_from_events():
+    """Извлекает цвета прямо из встроенных 256-цветных палитр (IMAGES.OPT) портретов в Lords.ff."""
+    import colorsys
+
+    lords_ff = os.path.join(IMGS_DIR, "Lords.ff")
+    if not os.path.exists(lords_ff):
+        return {}
+
+    blocks = RES._read_mqrc_blocks(lords_ff)
+    if not blocks:
+        return {}
+
+    uid_to_name = {}
+    fl_data = blocks.get(2, b"")
+    if fl_data:
+        count, = struct.unpack_from("<I", fl_data, 0)
+        p = 4
+        for _ in range(count):
+            if p + 260 > len(fl_data):
+                break
+            name = fl_data[p:p + 256].split(b"\x00")[0].decode("ascii", errors="ignore").upper()
+            f_uid, = struct.unpack_from("<I", fl_data, p + 256)
+            uid_to_name[f_uid] = name
+            p += 260
+
+    idx_uid = next((u for u, n in uid_to_name.items() if n.endswith("INDEX.OPT")), None)
+    opt_uid = next((u for u, n in uid_to_name.items() if n.endswith("IMAGES.OPT")), None)
+    idx_data = blocks.get(idx_uid, b"") if idx_uid else b""
+    opt_data = blocks.get(opt_uid, b"") if opt_uid else b""
+    if not idx_data or not opt_data:
+        return {}
+
+    p = 8
+    rec_count, = struct.unpack_from("<I", idx_data, 0)
+    idx_records = []
+    for _ in range(rec_count):
+        name_end = idx_data.find(b"\x00", p)
+        if name_end == -1 or name_end + 13 > len(idx_data):
+            break
+        name = idx_data[p:name_end].decode("ascii", errors="ignore").upper()
+        p = name_end + 1
+        a, b, c = struct.unpack_from("<III", idx_data, p)
+        p += 12
+        idx_records.append({"name": name, "a": a, "b": b})
+    idx_records.sort(key=lambda x: x["name"])
+
+    lords_slices = {
+        rec["name"]: opt_data[rec["a"]:rec["a"] + rec["b"]]
+        for rec in idx_records
+        if rec["b"] >= 1035 and rec["a"] + rec["b"] <= len(opt_data)
+    }
+
+    race_specs = [
+        ("empire",  "👑 Империя (Lords.ff)",         "LORDHUL03"),
+        ("clans",   "🪓 Горные Кланы (Lords.ff)",    "LORDDWL04"),
+        ("legions", "🔥 Легионы Проклятых (Lords.ff)", "LORDHEL01"),
+        ("undead",  "💀 Орды Нежити (Lords.ff)",     "LORDUNL01"),
+        ("elves",   "🌿 Эльфийский Союз (Lords.ff)", "LORDELL01"),
+        ("steel",   "⚔️ Нейтралы (Lords.ff)",        "LORDNEL01"),
+    ]
+
+    def _to_hex(rgb):
+        return f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
+
+    def _scale_val(rgb, target_v, sat_mult=1.0):
+        h, s, v = colorsys.rgb_to_hsv(rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0)
+        r, g, b = colorsys.hsv_to_rgb(h, min(1.0, s * sat_mult), min(1.0, max(0.0, target_v)))
+        return (int(round(r * 255)), int(round(g * 255)), int(round(b * 255)))
+
+    themes_out = {}
+    for key, title, lord_key in race_specs:
+        desc_bytes = lords_slices.get(lord_key.upper())
+        if not desc_bytes:
+            continue
+
+        pal_bytes = desc_bytes[11:1035]
+        pal_colors = []
+        for i in range(1, 256):
+            r, g, b = pal_bytes[i * 4], pal_bytes[i * 4 + 1], pal_bytes[i * 4 + 2]
+            if (r == 255 and g == 0 and b == 255) or (r < 6 and g < 6 and b < 6):
+                continue
+            pal_colors.append((r, g, b))
+
+        if not pal_colors:
+            continue
+
+        unique_rgb = list(dict.fromkeys(pal_colors))
+        hsv_list = []
+        for rgb in unique_rgb:
+            h, s, v = colorsys.rgb_to_hsv(rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0)
+            hsv_list.append((rgb, h, s, v))
+
+        dark_cands = [x for x in hsv_list if 0.05 <= x[3] <= 0.35 and x[2] >= 0.15] or hsv_list
+        dark_cands.sort(key=lambda x: (x[3], -x[2]))
+        base_dark = dark_cands[0][0]
+
+        acc_cands = [x for x in hsv_list if x[3] >= 0.38 and x[2] >= 0.25] or hsv_list
+        acc_cands.sort(key=lambda x: -(x[2] * 0.65 + x[3] * 0.35))
+        acc1_rgb, acc1_h, acc1_s, acc1_v = acc_cands[0]
+        if acc1_v < 0.68:
+            acc1_rgb = _scale_val(acc1_rgb, 0.85, 1.1)
+
+        def _hue_dist(h1, h2):
+            d = abs(h1 - h2)
+            return min(d, 1.0 - d)
+
+        acc2_cands = [x for x in acc_cands[1:] if _hue_dist(x[1], acc1_h) >= 0.14] or acc_cands[1:] or [acc_cands[0]]
+        acc2_cands.sort(key=lambda x: -(_hue_dist(x[1], acc1_h) * 0.7 + x[2] * 0.3))
+        acc2_rgb, _, _, acc2_v = acc2_cands[0]
+        if acc2_v < 0.68:
+            acc2_rgb = _scale_val(acc2_rgb, 0.85, 1.05)
+
+        themes_out[key] = {
+            "name": title,
+            "bgRadial": _to_hex(_scale_val(base_dark, 0.14, 0.85)),
+            "bgDeep": _to_hex(_scale_val(base_dark, 0.06, 0.80)),
+            "panelBg": _to_hex(_scale_val(base_dark, 0.11, 0.85)),
+            "cardBg": _to_hex(_scale_val(base_dark, 0.16, 0.85)),
+            "cardBg2": _to_hex(_scale_val(base_dark, 0.10, 0.80)),
+            "inputBg": _to_hex(_scale_val(base_dark, 0.07, 0.80)),
+            "borderDim": _to_hex(_scale_val(base_dark, 0.30, 0.75)),
+            "accent": _to_hex(acc1_rgb),
+            "accentRgb": f"{acc1_rgb[0]}, {acc1_rgb[1]}, {acc1_rgb[2]}",
+            "accent2": _to_hex(acc2_rgb),
+            "accent2Rgb": f"{acc2_rgb[0]}, {acc2_rgb[1]}, {acc2_rgb[2]}",
+            "textMain": "#e6e8ee",
+            "textMuted": "#8b92a0",
+        }
+
+    return themes_out
 
 
 class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
@@ -575,14 +711,57 @@ class UnitForgeHandler(BaseHTTPRequestHandler):
                 self._send_bytes(f.read(), "text/html; charset=utf-8")
             return
 
-        if path == "/portrait_studio.js":
-            with open(self._resolve_web_asset("portrait_studio.js"), "rb") as f:
+        if path in ("/portrait_studio.js", "/battle_studio.js", "/themes.js"):
+            with open(self._resolve_web_asset(path.lstrip("/")), "rb") as f:
                 self._send_bytes(f.read(), "application/javascript; charset=utf-8")
+            return
+
+        if path in ("/vendor/three.min.js", "/vendor/three.js", "/vendor/GLTFLoader.js"):
+            v_file = self._resolve_web_asset(path.lstrip("/").replace("/", os.sep))
+            if os.path.isfile(v_file):
+                with open(v_file, "rb") as f:
+                    self._send_bytes(f.read(), "application/javascript; charset=utf-8")
+                return
+
+        if path == "/api/race_palettes":
+            payload = json.dumps(extract_race_themes_from_events(), ensure_ascii=False).encode("utf-8")
+            self._send_bytes(payload, "application/json; charset=utf-8")
             return
 
         if path == "/api/portrait_frames":
             payload = json.dumps(portrait_studio.get_frames_list(), ensure_ascii=False).encode("utf-8")
             self._send_bytes(payload, "application/json; charset=utf-8")
+            return
+
+        if path == "/api/ui_theme":
+            theme_path = os.path.join(root_cfg.BASE_DIR, "ui_theme.json")
+            theme_key = "empire"
+            if os.path.isfile(theme_path):
+                try:
+                    with open(theme_path, "r", encoding="utf-8") as f:
+                        saved = json.load(f)
+                    if isinstance(saved, dict) and saved.get("theme"):
+                        theme_key = str(saved["theme"])
+                except Exception:
+                    pass
+            self._send_bytes(json.dumps({"ok": True, "theme": theme_key}, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+            return
+
+        if path == "/api/dock_layout":
+            layout_path = os.path.join(root_cfg.BASE_DIR, "bs_dock_layout.json")
+            data = {"ok": True, "layout": None}
+            if os.path.isfile(layout_path):
+                try:
+                    with open(layout_path, "r", encoding="utf-8") as f:
+                        saved = json.load(f)
+                    if isinstance(saved, dict):
+                        data.update(saved)
+                except Exception:
+                    pass
+            self._send_bytes(json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+            return
+
+        if battle_studio.handle_get(self, path):
             return
 
         if path == "/api/export_csv":
@@ -598,7 +777,7 @@ class UnitForgeHandler(BaseHTTPRequestHandler):
             tk_root.attributes("-topmost", True)
             save_path = filedialog.asksaveasfilename(
                 title="Сохранить архив с CSV-таблицами",
-                initialdir=root_cfg.GAME_DIR,
+                initialdir=root_cfg.get_last_dir("csv"),
                 initialfile="D2_Balance_CSV.zip",
                 defaultextension=".zip",
                 filetypes=[("ZIP архив", "*.zip")],
@@ -610,6 +789,7 @@ class UnitForgeHandler(BaseHTTPRequestHandler):
                 self._send_bytes(resp, "application/json; charset=utf-8")
                 return
 
+            root_cfg.set_last_dir(save_path, "csv")
             zip_bytes = csv_sync.export_tables_zip(tables)
             with open(save_path, "wb") as zf_out:
                 zf_out.write(zip_bytes)
@@ -808,7 +988,46 @@ class UnitForgeHandler(BaseHTTPRequestHandler):
             self._handle_post_error(exc)
 
     def _dispatch_post(self):
+        global RES
         path = urlparse(self.path).path
+
+        def _on_studio_media_changed():
+            global RES
+            image_cache.clear()
+            frame_cache.clear()
+            gif_cache.clear()
+            RES.bat_raw.clear()
+            RES.bat_slices.clear()
+            RES.voices_raw.clear()
+            if hasattr(RES.get_battle_media, "cache_clear"):
+                RES.get_battle_media.cache_clear()
+            RES._index_batunits(BATUNITS_FF)
+            RES._index_voices(MIDGARD_WDB)
+            build_units_metadata()
+
+        if path == "/api/ui_theme":
+            content_len = int(self.headers.get("Content-Length", 0))
+            raw_body = self.rfile.read(content_len).decode("utf-8") if content_len > 0 else "{}"
+            payload = json.loads(raw_body)
+            theme_path = os.path.join(root_cfg.BASE_DIR, "ui_theme.json")
+            with open(theme_path, "w", encoding="utf-8") as f:
+                json.dump({"theme": str(payload.get("theme", "empire"))}, f, ensure_ascii=False, indent=2)
+            self._send_bytes(b'{"ok":true}', "application/json; charset=utf-8")
+            return
+
+        if path == "/api/dock_layout":
+            content_len = int(self.headers.get("Content-Length", 0))
+            raw_body = self.rfile.read(content_len).decode("utf-8") if content_len > 0 else "{}"
+            payload = json.loads(raw_body)
+            layout_path = os.path.join(root_cfg.BASE_DIR, "bs_dock_layout.json")
+            with open(layout_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+            self._send_bytes(b'{"ok":true}', "application/json; charset=utf-8")
+            return
+
+        if battle_studio.handle_post(self, path, on_media_changed=_on_studio_media_changed):
+            return
+
         if path == "/api/change_building_unit":
             try:
                 content_len = int(self.headers.get("Content-Length", 0))
@@ -953,6 +1172,62 @@ class UnitForgeHandler(BaseHTTPRequestHandler):
                 self._handle_post_error(exc)
             return
 
+        if path == "/api/repair_detach":
+            try:
+                set_progress(True, "Повторный авто-детач (фикс звуков и анимаций)...", clear_logs=True)
+                try:
+                    res = batch_detach.run_repair_and_redetach(root_cfg.GAME_DIR)
+                    for attr_c in ("_iso_mtime", "_wdt_mtime", "_mid_mtime"):
+                        if hasattr(validate_database_integrity, attr_c):
+                            setattr(validate_database_integrity, attr_c, 0)
+                    image_cache.clear()
+                    frame_cache.clear()
+                    gif_cache.clear()
+                    RES.portraits_map.clear()
+                    RES.events_raw.clear()
+                    RES.bat_raw.clear()
+                    RES.bat_slices.clear()
+                    RES.voices_raw.clear()
+                    if hasattr(RES.get_battle_media, "cache_clear"):
+                        RES.get_battle_media.cache_clear()
+                    RES.build_indexes()
+                    build_units_metadata()
+                finally:
+                    set_progress(False)
+                resp = json.dumps({"ok": True, "result": res}, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(resp, "application/json; charset=utf-8", status=200)
+            except Exception as exc:
+                self._handle_post_error(exc)
+            return
+
+        if path == "/api/rebuild_archives":
+            try:
+                set_progress(True, "Пересборка и дефрагментация архивов (.ff / .wdt / .wdb)...", clear_logs=True)
+                try:
+                    root_cfg.init_paths(root_cfg.GAME_DIR)
+                    print("Создаём страховочный бэкап перед пересборкой архивов...")
+                    snap = root_cfg.make_snapshot("Дефрагментация архивов", "Чистая пересборка Events, Faces, BatUnits, ISOUnit, Battle.wdt, Midgard.wdb")
+                    res_list = mqrc_rebuilder.rebuild_all_game_archives(root_cfg.GAME_DIR)
+                    image_cache.clear()
+                    frame_cache.clear()
+                    gif_cache.clear()
+                    RES.portraits_map.clear()
+                    RES.events_raw.clear()
+                    RES.bat_raw.clear()
+                    RES.bat_slices.clear()
+                    RES.voices_raw.clear()
+                    if hasattr(RES.get_battle_media, "cache_clear"):
+                        RES.get_battle_media.cache_clear()
+                    RES.build_indexes()
+                    build_units_metadata()
+                finally:
+                    set_progress(False)
+                resp = json.dumps({"ok": True, "backup": snap.get("folder", ""), "results": res_list}, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(resp, "application/json; charset=utf-8", status=200)
+            except Exception as exc:
+                self._handle_post_error(exc)
+            return
+
         if path == "/api/create_mod":
             try:
                 content_len = int(self.headers.get("Content-Length", 0))
@@ -1001,7 +1276,6 @@ class UnitForgeHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/save_custom_portrait":
-            global RES
             try:
                 content_len = int(self.headers.get("Content-Length", 0))
                 raw_body = self.rfile.read(content_len).decode("utf-8")
@@ -1121,22 +1395,38 @@ def _patch_dbf_bytes(filepath, transform_fn):
     return res
 
 
+def _upsert_dbf_row(table, id_col, id_val, row_data):
+    """Если в таблице есть отключённая (deleted) запись с таким ID — включает её и перезаписывает, иначе добавляет новую."""
+    target_low = str(id_val).strip().lower()
+    for rec in table:
+        if str(rec[id_col]).strip().lower() == target_low:
+            if dbf.is_deleted(rec):
+                dbf.undelete(rec)
+            dbf.write(rec, **row_data)
+            return
+    table.append(row_data)
+
+
 def _next_free_dbf_id(existing_ids, prefix, start_num=9000):
-    max_num = start_num
     p_low = prefix.lower()
-    for val in existing_ids:
-        v_low = val.lower()
-        if v_low.startswith(p_low):
-            tail = v_low[len(p_low):len(p_low) + 4]
-            if tail.isdigit():
-                max_num = max(max_num, int(tail))
-    num = max_num + 1
-    while True:
-        cand = f"{p_low}{num:04d}"
-        if cand not in existing_ids:
-            existing_ids.add(cand)
-            return cand
-        num += 1
+    vanilla_ids = _get_zero_vanilla_ids()
+
+    prefixes = [p_low]
+    if len(p_low) == 6 and p_low[1:4].isdigit():
+        head_ch, tail_tag = p_low[0], p_low[4:6]
+        for idx in range(1, 1000):
+            prefixes.append(f"{head_ch}{idx:03d}{tail_tag}")
+
+    for cur_p in prefixes:
+        ranges = [(9001, 10000), (1, 9001)] if cur_p == p_low else [(1, 10000)]
+        for r_start, r_end in ranges:
+            for num in range(r_start, r_end):
+                cand = f"{cur_p}{num:04d}"
+                if cand not in existing_ids and cand not in vanilla_ids:
+                    existing_ids.add(cand)
+                    return cand
+
+    raise RuntimeError(f"Исчерпан лимит 10-байтовых ID для префикса {prefix}")
 
 
 def _parse_gold_cost(cost_str):
@@ -1210,8 +1500,8 @@ def create_leveled_unit_clone(donor_uid, target_level, custom_name=""):
     # 1. Записываем имя и описание в Tglobal.dbf
     t_glob = dbf.Table(TGLOBAL_DBF, codepage="cp866")
     t_glob.open(mode=dbf.READ_WRITE)
-    t_glob.append({"TXT_ID": new_name_txt, "TEXT": base_name, "VERIFIED": False, "CONTEXT": ""})
-    t_glob.append({"TXT_ID": new_desc_txt, "TEXT": base_desc, "VERIFIED": False, "CONTEXT": ""})
+    _upsert_dbf_row(t_glob, "TXT_ID", new_name_txt, {"TXT_ID": new_name_txt, "TEXT": base_name, "VERIFIED": False, "CONTEXT": ""})
+    _upsert_dbf_row(t_glob, "TXT_ID", new_desc_txt, {"TXT_ID": new_desc_txt, "TEXT": base_desc, "VERIFIED": False, "CONTEXT": ""})
     t_glob.close()
     root_cfg.ensure_dbf_integrity(TGLOBAL_DBF)
 
@@ -1244,7 +1534,7 @@ def create_leveled_unit_clone(donor_uid, target_level, custom_name=""):
             att_data["POWER"] = max(10, min(100, int(att_data["POWER"]) + pow_bonus))
         if att_data.get("INITIATIVE") is not None:
             att_data["INITIATIVE"] = max(1, min(99, int(att_data["INITIATIVE"]) + init_bonus))
-        t_att.append(att_data)
+        _upsert_dbf_row(t_att, "ATT_ID", new_aid, att_data)
         t_att.close()
         root_cfg.ensure_dbf_integrity(GATTACKS_DBF)
         return new_aid
@@ -1302,7 +1592,7 @@ def create_leveled_unit_clone(donor_uid, target_level, custom_name=""):
         "UPGRADE_B": "g000000000",
         "ENROLL_B": "g000000000",
     })
-    t_units.append(unit_data)
+    _upsert_dbf_row(t_units, "UNIT_ID", new_unit_id, unit_data)
     t_units.close()
     root_cfg.ensure_dbf_integrity(GUNITS_DBF)
 
@@ -1619,8 +1909,8 @@ def apply_race_leader_change(race_id, slot_field, old_uid, new_uid, auto_clone=F
 
             t_glob = dbf.Table(TGLOBAL_DBF, codepage="cp866")
             t_glob.open(mode=dbf.READ_WRITE)
-            t_glob.append({"TXT_ID": new_name_txt, "TEXT": clone_title, "VERIFIED": False, "CONTEXT": ""})
-            t_glob.append({"TXT_ID": new_desc_txt, "TEXT": clone_desc, "VERIFIED": False, "CONTEXT": ""})
+            _upsert_dbf_row(t_glob, "TXT_ID", new_name_txt, {"TXT_ID": new_name_txt, "TEXT": clone_title, "VERIFIED": False, "CONTEXT": ""})
+            _upsert_dbf_row(t_glob, "TXT_ID", new_desc_txt, {"TXT_ID": new_desc_txt, "TEXT": clone_desc, "VERIFIED": False, "CONTEXT": ""})
             t_glob.close()
             root_cfg.ensure_dbf_integrity(TGLOBAL_DBF)
 
@@ -1664,7 +1954,7 @@ def apply_race_leader_change(race_id, slot_field, old_uid, new_uid, auto_clone=F
                 "MOVE": max(1, int(u_data.get("MOVE") or 20)),
                 "SCOUT": max(0, int(u_data.get("SCOUT") or 4)),
             })
-            t_units.append(u_data)
+            _upsert_dbf_row(t_units, "UNIT_ID", final_uid, u_data)
             t_units.close()
             root_cfg.ensure_dbf_integrity(GUNITS_DBF)
 
@@ -1849,8 +2139,8 @@ def apply_race_guardian_change(race_id, old_uid, new_uid, auto_clone=True, custo
 
             t_glob = dbf.Table(TGLOBAL_DBF, codepage="cp866")
             t_glob.open(mode=dbf.READ_WRITE)
-            t_glob.append({"TXT_ID": new_name_txt, "TEXT": clone_title, "VERIFIED": False, "CONTEXT": ""})
-            t_glob.append({"TXT_ID": new_desc_txt, "TEXT": clone_desc, "VERIFIED": False, "CONTEXT": ""})
+            _upsert_dbf_row(t_glob, "TXT_ID", new_name_txt, {"TXT_ID": new_name_txt, "TEXT": clone_title, "VERIFIED": False, "CONTEXT": ""})
+            _upsert_dbf_row(t_glob, "TXT_ID", new_desc_txt, {"TXT_ID": new_desc_txt, "TEXT": clone_desc, "VERIFIED": False, "CONTEXT": ""})
             t_glob.close()
             root_cfg.ensure_dbf_integrity(TGLOBAL_DBF)
 
@@ -1873,7 +2163,7 @@ def apply_race_guardian_change(race_id, old_uid, new_uid, auto_clone=True, custo
                 "LEADERSHIP": None,
                 "LEADER_CAT": None,
             })
-            t_units.append(u_data)
+            _upsert_dbf_row(t_units, "UNIT_ID", final_uid, u_data)
             t_units.close()
             root_cfg.ensure_dbf_integrity(GUNITS_DBF)
 
@@ -2076,7 +2366,7 @@ def save_edited_unit(payload):
             if name_changed:
                 if not n_tid or n_tid == "x000000000" or n_tid in shared_name_tids:
                     n_tid = _next_free_dbf_id(existing_txt_ids, "x000tg")
-                    t_glob.append({"TXT_ID": n_tid, "TEXT": new_name, "VERIFIED": False, "CONTEXT": ""})
+                    _upsert_dbf_row(t_glob, "TXT_ID", n_tid, {"TXT_ID": n_tid, "TEXT": new_name, "VERIFIED": False, "CONTEXT": ""})
                 else:
                     for rec in t_glob:
                         if not dbf.is_deleted(rec) and str(rec["TXT_ID"]).strip().lower() == n_tid:
@@ -2085,7 +2375,7 @@ def save_edited_unit(payload):
             if desc_changed:
                 if not d_tid or d_tid == "x000000000" or d_tid in shared_desc_tids:
                     d_tid = _next_free_dbf_id(existing_txt_ids, "x000tg")
-                    t_glob.append({"TXT_ID": d_tid, "TEXT": new_desc, "VERIFIED": False, "CONTEXT": ""})
+                    _upsert_dbf_row(t_glob, "TXT_ID", d_tid, {"TXT_ID": d_tid, "TEXT": new_desc, "VERIFIED": False, "CONTEXT": ""})
                 else:
                     for rec in t_glob:
                         if not dbf.is_deleted(rec) and str(rec["TXT_ID"]).strip().lower() == d_tid:
@@ -2098,8 +2388,8 @@ def save_edited_unit(payload):
         t_glob.open(mode=dbf.READ_WRITE)
         n_tid = _next_free_dbf_id(existing_txt_ids, "x000tg")
         d_tid = _next_free_dbf_id(existing_txt_ids, "x000tg")
-        t_glob.append({"TXT_ID": n_tid, "TEXT": new_name, "VERIFIED": False, "CONTEXT": ""})
-        t_glob.append({"TXT_ID": d_tid, "TEXT": new_desc, "VERIFIED": False, "CONTEXT": ""})
+        _upsert_dbf_row(t_glob, "TXT_ID", n_tid, {"TXT_ID": n_tid, "TEXT": new_name, "VERIFIED": False, "CONTEXT": ""})
+        _upsert_dbf_row(t_glob, "TXT_ID", d_tid, {"TXT_ID": d_tid, "TEXT": new_desc, "VERIFIED": False, "CONTEXT": ""})
         t_glob.close()
         root_cfg.ensure_dbf_integrity(TGLOBAL_DBF)
 
@@ -2168,7 +2458,7 @@ def save_edited_unit(payload):
                             break
                 else:
                     a_ntid = _next_free_dbf_id(existing_txt_ids, "x000tg")
-                    t_g2.append({"TXT_ID": a_ntid, "TEXT": custom_atk_name, "VERIFIED": False, "CONTEXT": ""})
+                    _upsert_dbf_row(t_g2, "TXT_ID", a_ntid, {"TXT_ID": a_ntid, "TEXT": custom_atk_name, "VERIFIED": False, "CONTEXT": ""})
                     ow_fields["NAME_TXT"] = a_ntid
                 t_g2.close()
                 root_cfg.ensure_dbf_integrity(TGLOBAL_DBF)
@@ -2283,7 +2573,7 @@ def save_edited_unit(payload):
                 atk_txt_id = _next_free_dbf_id(existing_txt_ids, "x000tg")
                 t_g2 = dbf.Table(TGLOBAL_DBF, codepage="cp866")
                 t_g2.open(mode=dbf.READ_WRITE)
-                t_g2.append({"TXT_ID": atk_txt_id, "TEXT": custom_atk_name, "VERIFIED": False, "CONTEXT": ""})
+                _upsert_dbf_row(t_g2, "TXT_ID", atk_txt_id, {"TXT_ID": atk_txt_id, "TEXT": custom_atk_name, "VERIFIED": False, "CONTEXT": ""})
                 t_g2.close()
                 root_cfg.ensure_dbf_integrity(TGLOBAL_DBF)
                 att_data["NAME_TXT"] = atk_txt_id
@@ -2388,12 +2678,12 @@ def save_edited_unit(payload):
                                 alt_txt_id = _next_free_dbf_id(existing_txt_ids, "x000tg")
                                 t_g_alt = dbf.Table(TGLOBAL_DBF, codepage="cp866")
                                 t_g_alt.open(mode=dbf.READ_WRITE)
-                                t_g_alt.append({"TXT_ID": alt_txt_id, "TEXT": custom_alt_name, "VERIFIED": False, "CONTEXT": ""})
+                                _upsert_dbf_row(t_g_alt, "TXT_ID", alt_txt_id, {"TXT_ID": alt_txt_id, "TEXT": custom_alt_name, "VERIFIED": False, "CONTEXT": ""})
                                 t_g_alt.close()
                                 root_cfg.ensure_dbf_integrity(TGLOBAL_DBF)
                                 alt_data["NAME_TXT"] = alt_txt_id
 
-                            t_att.append(alt_data)
+                            _upsert_dbf_row(t_att, "ATT_ID", new_alt_aid, alt_data)
                             if isinstance(alt_obj, dict):
                                 att_cols_up = {f.upper() for f in t_att.field_names}
                                 for rec_a in t_att:
@@ -2463,7 +2753,7 @@ def save_edited_unit(payload):
                 if "QTY_WARDS" in att_data:
                     att_data["QTY_WARDS"] = len(packed_wards)
 
-            t_att.append(att_data)
+            _upsert_dbf_row(t_att, "ATT_ID", new_aid, att_data)
             att_cols_up = {f.upper() for f in t_att.field_names}
             for rec_a in t_att:
                 if str(rec_a["ATT_ID"]).strip().lower() == new_aid:
@@ -2652,7 +2942,7 @@ def save_edited_unit(payload):
                                 du_data[col_k] = f"g{max(0, min(9999, num_v)):04d}:r0000:y0000:e0000:w0000"
                             else:
                                 du_data[col_k] = num_v
-                        t_dyn.append(du_data)
+                        _upsert_dbf_row(t_dyn, "UPGRADE_ID", new_du_id, du_data)
                         extra_ow_fields[field_name] = new_du_id
                 t_dyn.close()
                 root_cfg.ensure_dbf_integrity(gdyn_path)
@@ -2773,7 +3063,7 @@ def save_edited_unit(payload):
                                 du_data[col_k] = f"g{max(0, min(9999, num_v)):04d}:r0000:y0000:e0000:w0000"
                             else:
                                 du_data[col_k] = num_v
-                        t_dyn.append(du_data)
+                        _upsert_dbf_row(t_dyn, "UPGRADE_ID", new_du_id, du_data)
                         extra_unit_fields[field_name] = new_du_id
                 t_dyn.close()
                 root_cfg.ensure_dbf_integrity(gdyn_path)
@@ -2797,7 +3087,7 @@ def save_edited_unit(payload):
         })
         if int(unit_data.get("UNIT_CAT") or 0) == 2:
             is_leader = True
-        t_units.append(unit_data)
+        _upsert_dbf_row(t_units, "UNIT_ID", final_uid, unit_data)
     if t_units is not None:
         t_units.close()
         root_cfg.ensure_dbf_integrity(GUNITS_DBF)
@@ -3004,10 +3294,12 @@ def _get_zero_vanilla_ids():
 def _is_custom_9001_id(id_str, prefix):
     s = str(id_str or "").strip().lower()
     p = prefix.lower()
-    if not s.startswith(p):
+    if len(s) != 10 or len(p) != 6:
         return False
-    tail = s[len(p):len(p) + 4]
-    if not (tail.isdigit() and int(tail) >= 9001):
+    if s[0] != p[0] or s[4:6] != p[4:6] or not s[1:4].isdigit():
+        return False
+    tail = s[6:10]
+    if not (tail.isdigit() and int(tail) >= 1):
         return False
     return s not in _get_zero_vanilla_ids()
 
@@ -3243,7 +3535,7 @@ def select_and_apply_game_dir():
     tk_root.attributes("-topmost", True)
     chosen = filedialog.askdirectory(
         title="Выберите корневую папку Disciples 2",
-        initialdir=root_cfg.GAME_DIR,
+        initialdir=root_cfg.get_last_dir("game_dir", root_cfg.GAME_DIR),
     )
     tk_root.destroy()
 
@@ -3251,6 +3543,7 @@ def select_and_apply_game_dir():
         return False, "cancelled", root_cfg.GAME_DIR
 
     chosen = os.path.normpath(chosen)
+    root_cfg.set_last_dir(chosen, "game_dir")
     if not os.path.exists(os.path.join(chosen, "Globals", "Gunits.dbf")):
         return False, "В выбранной папке не найдена директория Globals\\Gunits.dbf!", root_cfg.GAME_DIR
 
@@ -3490,6 +3783,116 @@ def validate_database_integrity():
                 add_issue("warning", "Графика", uid, uname, "Не найден портрет в Events.ff.", uid)
             if not u_cached.get("battle_anim"):
                 add_issue("warning", "Графика", uid, uname, "Не найдена боевая анимация в BatUnits.ff.", uid)
+        lcat_raw = r.get("LEADER_CAT")
+        has_leader_cat = lcat_raw is not None and str(lcat_raw).strip() not in ("", "0", "None")
+        if u_cat_v == 2 and has_leader_cat and os.path.exists(ISOUNIT_FF):
+            try:
+                if not hasattr(validate_database_integrity, "_iso_uids_cache") or validate_database_integrity._iso_mtime != os.path.getmtime(ISOUNIT_FF):
+                    import re as _re
+                    with open(ISOUNIT_FF, "rb") as _f_iso:
+                        _raw_iso = _f_iso.read().upper()
+                    found_full = {m.decode("ascii") for m in _re.findall(rb"G\d{3}UU\d{4}(?=(?:STOP|MOVE)\d)", _raw_iso)}
+                    validate_database_integrity._iso_uids_cache = found_full | {x[4:] for x in found_full if len(x) >= 10}
+                    validate_database_integrity._iso_mtime = os.path.getmtime(ISOUNIT_FF)
+
+                chain_uids = []
+                cur_u = uid
+                seen_u = set()
+                while cur_u and cur_u != "G000000000" and cur_u not in seen_u:
+                    seen_u.add(cur_u)
+                    chain_uids.append(cur_u)
+                    if len(cur_u) >= 10:
+                        chain_uids.append(cur_u[4:])
+                    u_row = unit_map.get(cur_u)
+                    cur_u = clean_id(u_row.get("BASE_UNIT")).upper() if u_row else ""
+
+                if not any(cu in validate_database_integrity._iso_uids_cache for cu in chain_uids):
+                    add_issue("critical", "Глобальная карта", uid, uname, "У лидера отсутствуют спрайты в IsoUnit.ff (STOP0..7 / MOVE0..7) — вылет на карте!", uid)
+            except Exception:
+                pass
+
+        # Проверка звуков в Battle.wdt (Атака, Удар 2, Ранение + Ходьба для UNIT_CAT == 2)
+        try:
+            wdt_check_path = os.path.join(os.path.dirname(IMGS_DIR), "Sounds", "Battle.wdt")
+            if os.path.exists(wdt_check_path):
+                if not hasattr(validate_database_integrity, "_wdt_units_cache") or validate_database_integrity._wdt_mtime != os.path.getmtime(wdt_check_path):
+                    from pathlib import Path as _Path
+                    _wdt_obj = clone_everywhere_mod.BattleWdtHandler(_Path(wdt_check_path))
+                    validate_database_integrity._wdt_units_cache = dict(_wdt_obj.units)
+                    validate_database_integrity._wdt_mtime = os.path.getmtime(wdt_check_path)
+
+                wdt_map = validate_database_integrity._wdt_units_cache
+                resolved_snd = {}
+                cur_su = uid
+                seen_su = set()
+                while cur_su and cur_su != "G000000000" and cur_su not in seen_su:
+                    seen_su.add(cur_su)
+                    u_snd_row = wdt_map.get(cur_su)
+                    if u_snd_row:
+                        for sk in ("attack_list", "hit1_list", "hit2_list", "damaged_list", "walk_list"):
+                            if not resolved_snd.get(sk) and str(u_snd_row.get(sk) or "").strip():
+                                resolved_snd[sk] = str(u_snd_row.get(sk)).strip()
+                    u_r_su = unit_map.get(cur_su)
+                    cur_su = clean_id(u_r_su.get("BASE_UNIT")).upper() if u_r_su else ""
+
+                missing_snd_labels = []
+                if not resolved_snd.get("attack_list") and not resolved_snd.get("hit1_list") and not resolved_snd.get("hit2_list"):
+                    missing_snd_labels.append("Атака/Удар 1/Удар 2")
+                if not resolved_snd.get("damaged_list"):
+                    missing_snd_labels.append("Ранение")
+                if u_cat_v == 2 and not resolved_snd.get("walk_list"):
+                    missing_snd_labels.append("Ходьба")
+
+                if missing_snd_labels:
+                    add_issue(
+                        "warning",
+                        "Звуки (Battle.wdt)",
+                        uid,
+                        uname,
+                        f"Не заданы звуковые списки (.LST): {', '.join(missing_snd_labels)}.",
+                        uid,
+                    )
+        except Exception:
+            pass
+
+        # Проверка голосовых реплик в Midgard.wdb для юнитов с UNIT_CAT == 2
+        if u_cat_v == 2 and os.path.exists(MIDGARD_WDB):
+            try:
+                if not hasattr(validate_database_integrity, "_mid_voices_cache") or validate_database_integrity._mid_mtime != os.path.getmtime(MIDGARD_WDB):
+                    from pathlib import Path as _Path
+                    _mwdb_obj = clone_everywhere_mod.MidgardWdbHandler(_Path(MIDGARD_WDB))
+                    _v_prefs = set()
+                    for _me in _mwdb_obj.entries:
+                        _mn = _me["name"].strip().upper()
+                        if len(_mn) >= 10 and _mn.startswith("G") and "UU" in _mn:
+                            _v_prefs.add(_mn[:10])
+                            _v_prefs.add(_mn[4:10])
+                    validate_database_integrity._mid_voices_cache = _v_prefs
+                    validate_database_integrity._mid_mtime = os.path.getmtime(MIDGARD_WDB)
+
+                mid_cache = validate_database_integrity._mid_voices_cache
+                voice_cands = []
+                cur_vu = uid
+                seen_vu = set()
+                while cur_vu and cur_vu != "G000000000" and cur_vu not in seen_vu:
+                    seen_vu.add(cur_vu)
+                    voice_cands.append(cur_vu)
+                    if len(cur_vu) >= 10:
+                        voice_cands.append(cur_vu[4:10])
+                    u_r_vu = unit_map.get(cur_vu)
+                    cur_vu = clean_id(u_r_vu.get("BASE_UNIT")).upper() if u_r_vu else ""
+
+                if not any(vc in mid_cache for vc in voice_cands):
+                    add_issue(
+                        "warning",
+                        "Озвучка (Midgard.wdb)",
+                        uid,
+                        uname,
+                        "У юнита категории 2 (Лидер) отсутствуют голосовые реплики в Midgard.wdb.",
+                        uid,
+                    )
+            except Exception:
+                pass
 
     # Проверка GRace.dbf
     for r in grace:
