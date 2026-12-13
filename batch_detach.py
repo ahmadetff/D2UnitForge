@@ -273,13 +273,10 @@ def run_detach_all_base_units(game_dir: str, dry_run: bool = False):
     wdt = cue.BattleWdtHandler(wdt_path) if wdt_path.exists() else None
     wdb = cue.MidgardWdbHandler(wdb_path) if wdb_path.exists() else None
 
-    def _uid_key(u: str) -> str:
-        return u[4:] if (len(u) >= 10 and u.startswith("G") and u[1:4].isdigit()) else u
-
     def _get_anim_index_prefs(ff_obj) -> set[str]:
         if not ff_obj:
             return set()
-        res_p = {fn[:10] for fn in ff_obj.files if len(fn) >= 10}
+        res_p = set()
         idx_id = ff_obj._find_system_file("INDEX.OPT")
         if idx_id and idx_id in ff_obj.active_records:
             idx_rec = ff_obj.active_records[idx_id]
@@ -290,10 +287,11 @@ def run_detach_all_base_units(game_dir: str, dry_run: bool = False):
                 for _ in range(cnt):
                     if p + 4 > len(idx_data):
                         break
+                    fid_i = cue.read_u32(idx_data, p)
                     p += 4
                     nm, p = cue.read_cstring(idx_data, p)
                     p += 8
-                    if len(nm) >= 10:
+                    if fid_i == 0xFFFFFFFF and len(nm) >= 10:
                         res_p.add(nm[:10].upper())
         return res_p
 
@@ -302,53 +300,27 @@ def run_detach_all_base_units(game_dir: str, dry_run: bool = False):
     fc_exact = {fn[:10] for fn in faces_ff.files if len(fn) >= 10} if faces_ff else set()
     bt_exact = _get_anim_index_prefs(bat_ff)
     is_exact = _get_anim_index_prefs(iso_ff)
-
-    ev_own_keys = {_uid_key(u) for u in ev_exact}
-    fc_own_keys = {_uid_key(u) for u in fc_exact}
-    bt_own_keys = {_uid_key(u) for u in bt_exact}
-    is_own_keys = {_uid_key(u) for u in is_exact}
     wb_file_prefs = {e["name"].upper()[:10] for e in wdb.entries if len(e["name"]) >= 10} if wdb else set()
-    wb_own_keys = {_uid_key(u) for u in wb_file_prefs}
-
-    # Индексируем все ID по хвосту UUxxxx (для связки любых префиксов G000 / G001 / G070 и т.д.)
-    all_uids_by_tail: dict[str, list[str]] = {}
-    for src_pool in (
-        unit_by_id.keys(),
-        (wdt.units.keys() if wdt else ()),
-        wb_file_prefs,
-        ev_exact,
-        fc_exact,
-        bt_exact,
-        is_exact,
-    ):
-        for raw_u in src_pool:
-            u_up = str(raw_u or "").strip().upper()
-            if len(u_up) >= 10 and u_up != "G000000000":
-                tail_k = _uid_key(u_up)
-                lst_t = all_uids_by_tail.setdefault(tail_k, [])
-                if u_up not in lst_t:
-                    lst_t.append(u_up)
 
     units_by_exact_name: dict[str, list[str]] = {}
-    for u_code, u_row in unit_by_id.items():
+    units_by_attack: dict[str, list[str]] = {}
+    for u_code, u_row in sorted(unit_by_id.items()):
         if not u_code or u_code == "G000000000":
             continue
         raw_nm = txt_by_id.get(clean_id(u_row.get("NAME_TXT")).upper(), "").strip()
         if raw_nm and not raw_nm.lower().startswith("unknown"):
             units_by_exact_name.setdefault(raw_nm.lower(), []).append(u_code)
+        atk1 = clean_id(u_row.get("ATTACK_ID")).upper()
+        if atk1 and atk1 != "G000000000" and (u_code in bt_exact or u_code in ev_exact):
+            units_by_attack.setdefault(atk1, []).append(u_code)
 
-    # Расширяем словарь обработки также на парные G000UUxxxx без звуков, если в Battle.wdt есть G001UUxxxx / G070UUxxxx
+    # Включаем в работу как юнитов с BASE_UNIT != G000000000, так и «сиротских» модовых юнитов (как G000UU8207) без своих спрайтов
     work_uids: dict[str, str] = dict(base_unit_dict)
-    if wdt:
-        for u_code in list(unit_by_id.keys()):
-            if u_code in work_uids or not u_code or u_code == "G000000000":
-                continue
-            ue_cur = wdt.units.get(u_code)
-            has_cur = bool(ue_cur and any(str(ue_cur.get(k) or "").strip() for k in ("attack_list", "hit1_list", "hit2_list", "damaged_list", "walk_list")))
-            if not has_cur:
-                sibs = [s for s in all_uids_by_tail.get(_uid_key(u_code), []) if s != u_code and s in wdt.units]
-                if sibs:
-                    work_uids[u_code] = sibs[0]
+    for u_code, u_row in unit_by_id.items():
+        if u_code in work_uids or not u_code or u_code == "G000000000":
+            continue
+        if u_code not in bt_exact or u_code not in ev_exact:
+            work_uids[u_code] = ""
 
     tasks = []
     for uid, base_u in work_uids.items():
@@ -356,13 +328,8 @@ def run_detach_all_base_units(game_dir: str, dry_run: bool = False):
         uname = txt_by_id.get(clean_id(row.get("NAME_TXT")).upper(), uid)
         is_leader = (int(row.get("UNIT_CAT") or 0) == 2)
 
-        chain = _build_chain(base_u, unit_by_id)
-
-        # Приоритет 1: тот же хвост UUxxxx под любым префиксом мода (G000 <-> G001 <-> G070 и т.д.)
-        for base_item in list([uid] + chain):
-            for sib_u in all_uids_by_tail.get(_uid_key(base_item), []):
-                if sib_u != uid and sib_u not in chain:
-                    chain.append(sib_u)
+        # Приоритет 1: строгая прямая цепочка BASE_UNIT из Gunits.dbf
+        chain = _build_chain(base_u, unit_by_id) if base_u else []
 
         # Приоритет 2: 100% точное совпадение полного имени в Tglobal.dbf (например, Сквайр 0001 <-> 5201)
         exact_key = uname.strip().lower()
@@ -370,18 +337,39 @@ def run_detach_all_base_units(game_dir: str, dry_run: bool = False):
             for twin_u in units_by_exact_name.get(exact_key, []):
                 if twin_u != uid and twin_u not in chain:
                     chain.append(twin_u)
-                    for sib_u in all_uids_by_tail.get(_uid_key(twin_u), []):
-                        if sib_u != uid and sib_u not in chain:
-                            chain.append(sib_u)
                     for sub_b in _build_chain(twin_u, unit_by_id):
                         if sub_b != uid and sub_b not in chain:
                             chain.append(sub_b)
 
+        # Приоритет 3 (только если цепочка пуста): донор по общей основной атаке или PREV_ID (для модовых юнитов без BASE_UNIT)
+        if not chain:
+            atk1 = clean_id(row.get("ATTACK_ID")).upper()
+            for atk_donor in units_by_attack.get(atk1, []):
+                if atk_donor != uid and atk_donor not in chain:
+                    chain.append(atk_donor)
+            prev_u = clean_id(row.get("PREV_ID")).upper()
+            if prev_u and prev_u != "G000000000" and prev_u != uid and prev_u not in chain:
+                chain.append(prev_u)
+
         cands = [c for c in chain if c != uid]
 
-        # Проверяем наличие ИМЕННО точного ID, чтобы не спутать с базовым префиксом!
-        ev_own = uid in ev_exact
-        fc_own = uid in fc_exact
+        # Если у юнита в оригинале был BASE_UNIT, в D2 приоритет портрета/лица принадлежит именно BASE_UNIT (у uid могла быть заглушка шаблона)
+        base_ev_donor = next((c for c in cands if c in ev_exact), "") if base_u else ""
+        base_fc_donor = next((c for c in cands if c in fc_exact), "") if base_u else ""
+
+        def _resolve_in_set(cand_u: str, pool: set[str]) -> str:
+            if cand_u in pool:
+                return cand_u
+            if len(cand_u) >= 10 and cand_u.startswith("G00") and cand_u[3] in "0123":
+                tail_u = cand_u[4:]
+                for g_idx in ("0", "1", "2", "3"):
+                    alt_u = f"G00{g_idx}{tail_u}"
+                    if alt_u in pool:
+                        return alt_u
+            return ""
+
+        ev_own = (uid in ev_exact) and not base_ev_donor
+        fc_own = (uid in fc_exact) and not base_fc_donor
         bt_own = uid in bt_exact
         is_own = uid in is_exact
 
@@ -391,12 +379,15 @@ def run_detach_all_base_units(game_dir: str, dry_run: bool = False):
             ue = wdt.units[u_code]
             return any(str(ue.get(k) or "").strip() for k in ("attack_list", "hit1_list", "hit2_list", "damaged_list", "walk_list"))
 
-        ev_d = "" if ev_own else next((c for c in cands if c in ev_exact or _uid_key(c) in ev_own_keys), "")
-        fc_d = "" if fc_own else next((c for c in cands if c in fc_exact or _uid_key(c) in fc_own_keys), "")
-        bt_d = "" if bt_own else next((c for c in cands if c in bt_exact or _uid_key(c) in bt_own_keys), "")
-        is_d = "" if is_own else (next((c for c in cands if c in is_exact or _uid_key(c) in is_own_keys), "") if is_leader else "")
+        ev_d = base_ev_donor if base_ev_donor else ("" if ev_own else next((r for c in cands if (r := _resolve_in_set(c, ev_exact))), ""))
+        fc_d = base_fc_donor if base_fc_donor else ("" if fc_own else next((r for c in cands if (r := _resolve_in_set(c, fc_exact))), ""))
+        bt_d = "" if bt_own else next((r for c in cands if (r := _resolve_in_set(c, bt_exact))), "")
+        is_d = "" if is_own else (next((r for c in cands if (r := _resolve_in_set(c, is_exact))), "") if is_leader else "")
         wd_d = "" if _has_valid_wdt_sounds(uid) else next((c for c in cands if _has_valid_wdt_sounds(c)), "")
-        wb_d = "" if (uid in wb_file_prefs) else (next((c for c in cands if c in wb_file_prefs or _uid_key(c) in wb_own_keys), "") if is_leader else "")
+        wb_d = "" if (uid in wb_file_prefs) else (next((c for c in cands if c in wb_file_prefs), "") if is_leader else "")
+
+        if uid not in base_unit_dict and not any((ev_d, fc_d, bt_d, is_d, wd_d, wb_d)):
+            continue
 
         tasks.append({
             "uid": uid,
@@ -564,37 +555,16 @@ def run_detach_all_base_units(game_dir: str, dry_run: bool = False):
         anims_id = ff._find_system_file("ANIMS.OPT")
         if not (idx_id and anims_id):
             return 0
-        mod_prefs = ff._all_mod_prefixes()
-        donor_to_targets: dict[str, list[str]] = {}
-        all_targets: set[str] = set()
-        for d_raw, t_raw in pairs:
-            d_u, t_u = d_raw.upper(), t_raw.upper()
-            real_d = ff._resolve_donor_prefix(d_u)
-            all_targets.add(t_u)
-            donor_to_targets.setdefault(real_d, []).append(t_u)
-            if len(t_u) >= 4 and t_u.startswith("G") and t_u[1:4].isdigit():
-                for gp in mod_prefs:
-                    tp = gp + t_u[4:]
-                    if tp not in all_targets and tp not in {k[:10] for k in ff.files}:
-                        all_targets.add(tp)
-                        donor_to_targets.setdefault(real_d, []).append(tp)
-
-        files_items = list(ff.files.items())
-        for fname, fid in files_items:
-            p10 = fname[:10]
-            if p10 in donor_to_targets:
-                suffix = fname[10:]
-                for tp in donor_to_targets[p10]:
-                    ff.files[tp + suffix] = fid
 
         idx_rec = ff.active_records[idx_id]
         anims_rec = ff.active_records[anims_id]
         idx_data = bytes(idx_rec["raw_block"][:idx_rec["size"]])
         anims_buf = bytearray(anims_rec["raw_block"][:anims_rec["size"]])
 
+        # Собираем только реальные последовательности (fid == 0xFFFFFFFF) из INDEX.OPT
+        existing_prefs = set()
         count = cue.read_u32(idx_data, 0)
-        records = []
-        cloned_cnt = 0
+        parsed_idx = []
         p = 4
         for _ in range(count):
             start = p
@@ -604,9 +574,46 @@ def run_detach_all_base_units(game_dir: str, dry_run: bool = False):
             anim_off, seq = struct.unpack_from("<II", idx_data, p)
             p += 8
             up_n = name.upper()
+            if fid == 0xFFFFFFFF and len(up_n) >= 10:
+                existing_prefs.add(up_n[:10])
+            parsed_idx.append((start, p, fid, name, up_n, anim_off, seq))
+
+        donor_to_targets: dict[str, list[str]] = {}
+        all_targets: set[str] = set()
+        for d_raw, t_raw in pairs:
+            d_u, t_u = d_raw.upper(), t_raw.upper()
+            if t_u in existing_prefs:
+                continue
+            real_d = d_u if d_u in existing_prefs else next(
+                (cand for cand in ([d_u] + [f"G00{g}{d_u[4:]}" for g in range(4)]) if cand in existing_prefs),
+                ""
+            )
+            if not real_d:
+                continue
+            all_targets.add(t_u)
+            if t_u not in donor_to_targets.setdefault(real_d, []):
+                donor_to_targets[real_d].append(t_u)
+
+        if not donor_to_targets:
+            return 0
+
+        # Удаляем старые висячие файлы целей без записей в INDEX.OPT и копируем файлы доноров
+        for k_old in [k for k in ff.files if k[:10].upper() in all_targets]:
+            del ff.files[k_old]
+        files_items = list(ff.files.items())
+        for fname, fid in files_items:
+            p10 = fname[:10].upper()
+            if p10 in donor_to_targets:
+                suffix = fname[10:]
+                for tp in donor_to_targets[p10]:
+                    ff.files[tp + suffix] = fid
+
+        records = []
+        cloned_cnt = 0
+        for start, end_p, fid, name, up_n, anim_off, seq in parsed_idx:
             p10 = up_n[:10]
             if p10 not in all_targets:
-                records.append((up_n, bytes(idx_data[start:p])))
+                records.append((up_n, bytes(idx_data[start:end_p])))
             if p10 in donor_to_targets and fid == 0xFFFFFFFF:
                 g_ptr = anim_off
                 g_count = cue.read_u32(anims_buf, g_ptr)
@@ -714,7 +721,7 @@ def run_repair_and_redetach(game_dir: str) -> dict:
     backups_dir = root / "D2UnitForge_Backups"
 
     ref_dir = None
-    for cand_name in ("0001_PRE_AUTODETACH", "0000_INITIAL_ZERO"):
+    for cand_name in ("0000_INITIAL_ZERO", "0001_PRE_AUTODETACH"):
         p = backups_dir / cand_name
         if (p / "Globals" / "Gunits.dbf").exists():
             ref_dir = p
@@ -806,7 +813,7 @@ def run_repair_and_redetach(game_dir: str) -> dict:
         _save_wdb_clean(ref_wdb, cur_wdb_p)
         print("[REPAIR] Midgard.wdb восстановлен из эталона.")
 
-    for ff_name in ("BatUnits.ff", "ISOUnit.ff"):
+    for ff_name in ("Events.ff", "Faces.ff", "BatUnits.ff", "ISOUnit.ff"):
         ref_ff_p = ref_dir / "Imgs" / ff_name
         cur_ff_p = root / "Imgs" / ff_name
         if ref_ff_p.exists() and cur_ff_p.exists():

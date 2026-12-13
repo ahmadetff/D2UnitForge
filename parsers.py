@@ -102,12 +102,13 @@ def parse_capital_icons_ff(filepath):
 
     blocks = {}
     pos = 0x1C
-    while pos < len(data) - 28:
+    while pos <= len(data) - 28:
         if data[pos:pos+4] != b'MQRC':
             break
-        uid, size = struct.unpack_from('<II', data, pos + 8)
-        blocks[uid] = data[pos+28 : pos+28+size]
-        pos += 28 + size
+        uid, size, real_size, is_active = struct.unpack_from('<IIII', data, pos + 8)
+        if is_active == 1:
+            blocks[uid] = data[pos+28 : pos+28+size]
+        pos += 28 + max(size, real_size)
 
     fl_data = blocks.get(2, b"")
     count, = struct.unpack_from('<I', fl_data, 0)
@@ -283,12 +284,13 @@ def parse_batunits_ff(filepath):
 
     blocks = {}
     pos = 0x1C
-    while pos < len(data) - 28:
+    while pos <= len(data) - 28:
         if data[pos:pos+4] != b'MQRC':
             break
-        uid, size = struct.unpack_from('<II', data, pos + 8)
-        blocks[uid] = data[pos+28 : pos+28+size]
-        pos += 28 + size
+        uid, size, real_size, is_active = struct.unpack_from('<IIII', data, pos + 8)
+        if is_active == 1:
+            blocks[uid] = data[pos+28 : pos+28+size]
+        pos += 28 + max(size, real_size)
 
     raw_images = {}
     name_to_uid = {}
@@ -308,6 +310,10 @@ def parse_batunits_ff(filepath):
             if name.endswith('.PNG') and img_uid in blocks and blocks[img_uid].startswith(b'\x89PNG'):
                 raw_images[img_uid] = blocks[img_uid]
             p += 260
+
+    for b_uid, b_data in blocks.items():
+        if b_uid not in raw_images and b_data.startswith(b'\x89PNG'):
+            raw_images[b_uid] = b_data
 
     idx_uid = next((uid for name, uid in name_to_uid.items() if name.endswith("INDEX.OPT")), None)
     img_opt_uid = next((uid for name, uid in name_to_uid.items() if name.endswith("IMAGES.OPT")), None)
@@ -795,11 +801,12 @@ def parse_simple_png_ff(filepath, strip_suffix=""):
 
     blocks = {}
     pos = 0x1C
-    while pos < len(data) - 28:
+    while pos <= len(data) - 28:
         if data[pos:pos+4] != b'MQRC': break
-        uid, size = struct.unpack_from('<II', data, pos + 8)
-        blocks[uid] = data[pos+28 : pos+28+size]
-        pos += 28 + size
+        uid, size, real_size, is_active = struct.unpack_from('<IIII', data, pos + 8)
+        if is_active == 1:
+            blocks[uid] = data[pos+28 : pos+28+size]
+        pos += 28 + max(size, real_size)
 
     fl_data = blocks.get(2, b"")
     count, = struct.unpack_from('<I', fl_data, 0)
@@ -1091,9 +1098,9 @@ def _get_cached_unit_faces():
 
 
 def parse_capitals_data(lazy_media=False):
-    tglobal = list(DBF(TGLOBAL_DBF, encoding='cp866', char_decode_errors='ignore', ignore_missing_memofile=True))
-    gbuild = list(DBF(GBUILD_DBF, encoding='cp866', char_decode_errors='ignore', ignore_missing_memofile=True))
-    gunits = list(DBF(GUNITS_DBF, encoding='cp866', char_decode_errors='ignore', ignore_missing_memofile=True))
+    tglobal = load_dbf_data(TGLOBAL_DBF)
+    gbuild = load_dbf_data(GBUILD_DBF)
+    gunits = load_dbf_data(GUNITS_DBF)
 
     txt_map = {str(r.get('TXT_ID', '')).strip().upper(): str(r.get('TEXT', '')).strip() for r in tglobal}
     bld_icons = _get_cached_bld_icons()
@@ -1231,7 +1238,7 @@ def parse_capitals_data(lazy_media=False):
                 cw, ch = sp_info.get("cw", 640), sp_info.get("ch", 600)
                 if bid and pos_x == 0 and pos_y == 0 and (cw < 600 or ch < 550) and len(parts) > 10:
                     try:
-                        hx, hy = int(parts.strip()), int(parts.strip())
+                        hx, hy = int(parts[9].strip()), int(parts[10].strip())
                         if hx >= 0 and hy >= 0:
                             pos_x, pos_y = hx, hy
                     except ValueError:
@@ -1320,7 +1327,7 @@ def parse_capitals_data(lazy_media=False):
         blds.sort(key=lambda item: (item["level"], item["bid"]))
 
     grace_path = os.path.join(DBF_DIR, "GRace.dbf")
-    grace_rows = list(DBF(grace_path, encoding='cp866', char_decode_errors='ignore', ignore_missing_memofile=True)) if os.path.exists(grace_path) else []
+    grace_rows = load_dbf_data(grace_path) if os.path.exists(grace_path) else []
     race_to_cap_key = {
         "G000RR0000": "HUMAN",
         "G000RR0001": "DWARF",
@@ -1398,12 +1405,13 @@ class OnTheFlyResourceManager:
             data = f.read()
         blocks = {}
         pos = 0x1C
-        while pos < len(data) - 28:
+        while pos <= len(data) - 28:
             if data[pos:pos + 4] != b"MQRC":
                 break
-            uid, size = struct.unpack_from("<II", data, pos + 8)
-            blocks[uid] = data[pos + 28:pos + 28 + size]
-            pos += 28 + size
+            uid, size, real_size, is_active = struct.unpack_from("<IIII", data, pos + 8)
+            if is_active == 1:
+                blocks[uid] = data[pos + 28:pos + 28 + size]
+            pos += 28 + max(size, real_size)
         return blocks
 
     def _index_events(self, filepath):

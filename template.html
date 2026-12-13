@@ -1037,12 +1037,18 @@
             <button id="btn-csv-sync" class="drawer-btn" onclick="openCsvSyncModal()" title="Массовый экспорт и импорт баланса через CSV (Excel / Google Таблицы)">
                 <span>📊 CSV Баланс</span>
             </button>
+            <button id="btn-lua-scripts" class="drawer-btn" style="display:none;" onclick="openLuaScriptsModal()" title="Редактор параметров Lua-скриптов и перков мода (папка Scripts)">
+                <span>📜 Lua-скрипты</span>
+            </button>
             <button id="btn-validate-db" class="drawer-btn" onclick="openDbValidator()" title="Проверить таблицы DBF и архивы на ошибки, битые ссылки и причины вылетов">
                 <span>🩺 Целостность файлов</span>
             </button>
             <button id="btn-check-updates" class="drawer-btn" onclick="openUpdateModal()" title="Проверить наличие новой версии на GitHub">
                 <span>🔄 Обновления</span>
                 <span id="upd-badge-ver" style="font-size:0.78em; color:#888; font-family:monospace;"></span>
+            </button>
+            <button id="btn-export-diag" class="drawer-btn" onclick="exportDiagnosticReport()" title="Сохранить ZIP-архив с логами и отчётом об ошибках">
+                <span>🐞 Отчёт об ошибке</span>
             </button>
         </div>
     </aside>
@@ -1767,12 +1773,18 @@
         function updateUModifHint(idx) {
             const inp = document.getElementById(`edit-umodif-${idx}`);
             const hint = document.getElementById(`edit-umodif-hint-${idx}`);
+            const luaBtn = document.getElementById(`edit-umodif-lua-${idx}`);
             if (!inp || !hint) return;
             const v = inp.value.trim().toUpperCase();
             const found = EDIT_UNIT_MODIFS.find(([mid]) => mid === v);
             const txt = found ? found.at(1) : (v || 'Пусто');
             hint.innerText = txt;
             hint.title = txt;
+            if (luaBtn) {
+                const scrPath = MODIF_SCRIPT_MAP[v] || '';
+                luaBtn.style.display = scrPath ? 'inline-block' : 'none';
+                luaBtn.title = scrPath ? `Настроить Lua-скрипт: ${scrPath}` : '';
+            }
         }
 
         function handleConfirmUnitEdit() {
@@ -1815,6 +1827,8 @@
         let EDIT_IMMU_CLASSES = [];
         let HAS_GUMODIF = false;
         let EDIT_UNIT_MODIFS = [];
+        let HAS_LUA_SCRIPTS = false;
+        let MODIF_SCRIPT_MAP = {};
         let HAS_EXT_ATTACK_COLS = false;
         let isExtendedReaches = false;
         let EDIT_REACHES = [
@@ -2178,6 +2192,7 @@
         function addAttackSlot() {
             if (draftAttacks.length < 2 && allAttacks.length > 0) {
                 syncDraftAttackFromInputs(0);
+                syncDraftAltAttackFromInputs(0);
                 const baseInit = draftAttacks[0]?.initiative || allAttacks[0].initiative || 50;
                 const baseReach = draftAttacks[0]?.reach_id ?? allAttacks[0].reach_id ?? 3;
                 draftAttacks.push({ ...allAttacks[0], initiative: baseInit, reach_id: baseReach });
@@ -2186,7 +2201,12 @@
         }
 
         function removeSecondAttack() {
-            if (draftAttacks.length > 1) { draftAttacks.pop(); renderAttackEditSlots(); }
+            if (draftAttacks.length > 1) {
+                syncDraftAttackFromInputs(0);
+                syncDraftAltAttackFromInputs(0);
+                draftAttacks.pop();
+                renderAttackEditSlots();
+            }
         }
 
         function syncDraftAttackFromInputs(idx) {
@@ -2651,13 +2671,16 @@
                         const dlOpts = EDIT_UNIT_MODIFS.map(([mid, label]) => `<option value="${mid}">${label}</option>`).join('');
                         const slotInputs = [0, 1, 2, 3, 4, 5].map(idx => {
                             const curVal = document.getElementById(`edit-umodif-${idx}`)?.value ?? (uModifs.at(idx) || "");
-                            const found = EDIT_UNIT_MODIFS.find(([mid]) => mid === curVal.toUpperCase());
+                            const upVal = curVal.trim().toUpperCase();
+                            const found = EDIT_UNIT_MODIFS.find(([mid]) => mid === upVal);
                             const hintTxt = found ? found.at(1) : (curVal ? curVal : 'Пусто');
+                            const scrPath = MODIF_SCRIPT_MAP[upVal] || '';
                             return `
                                 <div style="display:flex; flex-direction:column; gap:2px; padding:4px 6px; background:rgba(255,255,255,0.03); border-radius:5px; border:1px solid #2b2b38;">
                                     <div style="display:flex; gap:5px; align-items:center;">
                                         <span style="color:#888; font-size:0.8em; min-width:52px;">Слот ${idx + 1}:</span>
                                         <input type="text" id="edit-umodif-${idx}" list="ps-umodifs-datalist" value="${curVal}" placeholder="Поиск по описанию или ID..." class="u-edit-input" style="flex:1; padding:3px 7px; font-size:0.85em;" oninput="updateUModifHint(${idx})">
+                                        <button type="button" id="edit-umodif-lua-${idx}" class="btn-back" style="display:${scrPath ? 'inline-block' : 'none'}; margin-top:0; padding:2px 7px; font-size:0.8em; border-color:#9b59b6; color:#d291ff;" title="Настроить Lua-скрипт: ${scrPath}" onclick="openLuaScriptsModal(document.getElementById('edit-umodif-${idx}').value.trim())">📜</button>
                                         <button type="button" class="btn-back" style="margin-top:0; padding:2px 7px; font-size:0.8em;" title="Очистить слот" onclick="document.getElementById('edit-umodif-${idx}').value=''; updateUModifHint(${idx});">✕</button>
                                     </div>
                                     <div id="edit-umodif-hint-${idx}" style="font-size:0.78em; color:#f1c40f; padding-left:57px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${hintTxt}">${hintTxt}</div>
@@ -3814,6 +3837,10 @@
                 EDIT_IMMU_CLASSES = (immuData && Array.isArray(immuData.classes)) ? immuData.classes : [];
                 HAS_GUMODIF = Boolean(umodData && umodData.has_gumodif);
                 EDIT_UNIT_MODIFS = (umodData && Array.isArray(umodData.options)) ? umodData.options : [];
+                HAS_LUA_SCRIPTS = Boolean(umodData && umodData.has_scripts);
+                MODIF_SCRIPT_MAP = (umodData && umodData.modif_script_map) ? umodData.modif_script_map : {};
+                const btnLua = document.getElementById('btn-lua-scripts');
+                if (btnLua) btnLua.style.display = HAS_LUA_SCRIPTS ? 'flex' : 'none';
                 HAS_EXT_ATTACK_COLS = Boolean(extAtkData && extAtkData.has_ext_attack_cols);
                 applyFilters();
             } catch (e) {
@@ -4320,6 +4347,10 @@
                 EDIT_IMMU_CLASSES = (immuData && Array.isArray(immuData.classes)) ? immuData.classes : [];
                 HAS_GUMODIF = Boolean(umodData && umodData.has_gumodif);
                 EDIT_UNIT_MODIFS = (umodData && Array.isArray(umodData.options)) ? umodData.options : [];
+                HAS_LUA_SCRIPTS = Boolean(umodData && umodData.has_scripts);
+                MODIF_SCRIPT_MAP = (umodData && umodData.modif_script_map) ? umodData.modif_script_map : {};
+                const btnLua = document.getElementById('btn-lua-scripts');
+                if (btnLua) btnLua.style.display = HAS_LUA_SCRIPTS ? 'flex' : 'none';
                 HAS_EXT_ATTACK_COLS = Boolean(extAtkData && extAtkData.has_ext_attack_cols);
                 updateGameDirLabel(dirData.game_dir, dirData.valid);
                 let hidden = Boolean(dirData.hide_startup_warn);
@@ -4663,6 +4694,268 @@ async function applyCsvImport() {
         await uiAlert(res.message);
     } finally {
         hideBusyOverlay();
+    }
+}
+
+</script>
+<div class="save-choice-overlay" id="lua-scripts-modal" style="z-index: 274;" onclick="if(event.target===this) this.style.display='none'">
+    <div class="save-choice-box" style="width: 960px; max-width: 96vw; height: 84vh; border-color: #9b59b6; padding: 18px 22px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #2c2c38; padding-bottom:10px; gap:10px; flex-wrap:wrap;">
+            <span style="color:#d291ff; font-weight:bold; font-size:1.12em;">📜 Редактор Lua-скриптов и перков мода (Scripts)</span>
+            <div style="display:flex; gap:8px; align-items:center;">
+                <select id="lua-cat-filter" class="u-edit-input" style="font-size:0.85em;" onchange="renderLuaScriptsList()">
+                    <option value="ALL">Все категории</option>
+                    <option value="perks">Перки (perks)</option>
+                    <option value="units">Юниты (units)</option>
+                    <option value="items">Предметы (items)</option>
+                    <option value="leadermods">Лидеры (leaderMods)</option>
+                    <option value="spells">Заклинания (spells)</option>
+                </select>
+                <input type="text" id="lua-search-inp" class="u-edit-input" style="width:230px; font-size:0.85em;" placeholder="Поиск по имени, ID, файлу, юниту..." oninput="renderLuaScriptsList()">
+                <button class="btn-back" style="margin-top:0; padding:4px 12px;" onclick="document.getElementById('lua-scripts-modal').style.display='none'">✕</button>
+            </div>
+        </div>
+        <div style="display:flex; gap:14px; flex:1; min-height:0; margin-top:6px;">
+            <div id="lua-scripts-list" style="width: 44%; overflow-y:auto; display:flex; flex-direction:column; gap:6px; padding-right:4px;"></div>
+            <div id="lua-script-editor" style="flex:1; background:#14141a; border:1px solid #2e2e3a; border-radius:8px; padding:14px; overflow-y:auto; display:flex; flex-direction:column; gap:10px;">
+                <div style="color:#888; text-align:center; margin:auto;">Выберите скрипт слева для просмотра и изменения параметров</div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+let allLuaScriptsCache = [];
+let activeLuaEntryId = "";
+
+async function openLuaScriptsModal(preselectModifId = "") {
+    const modal = document.getElementById('lua-scripts-modal');
+    const listEl = document.getElementById('lua-scripts-list');
+    const edEl = document.getElementById('lua-script-editor');
+    listEl.innerHTML = '<div style="color:#aaa; padding:14px;">Сканирование папки Scripts...</div>';
+    edEl.innerHTML = '<div style="color:#888; text-align:center; margin:auto;">Загрузка...</div>';
+    document.getElementById('lua-search-inp').value = preselectModifId || '';
+    document.getElementById('lua-cat-filter').value = 'ALL';
+    modal.style.display = 'flex';
+
+    try {
+        const resp = await fetch('/api/lua_scripts?t=' + Date.now());
+        const data = await resp.json();
+        allLuaScriptsCache = data.scripts || [];
+        renderLuaScriptsList(preselectModifId);
+    } catch (e) {
+        listEl.innerHTML = `<div style="color:#ff7675;">Ошибка загрузки Lua-скриптов: ${e}</div>`;
+    }
+}
+
+function renderLuaScriptsList(autoSelectId = "") {
+    const listEl = document.getElementById('lua-scripts-list');
+    const q = (document.getElementById('lua-search-inp')?.value || '').trim().toLowerCase();
+    const cat = document.getElementById('lua-cat-filter')?.value || 'ALL';
+
+    const filtered = allLuaScriptsCache.filter(s => {
+        if (cat !== 'ALL' && s.category !== cat) return false;
+        if (!q) return true;
+        const hay = [
+            s.title,
+            s.rel_path,
+            ...(s.linked_ids || []),
+            ...(s.assigned_units || []),
+            ...(s.params || []).map(p => p.label)
+        ].join(' ').toLowerCase();
+        return hay.includes(q);
+    });
+
+    if (!filtered.length) {
+        listEl.innerHTML = '<div style="color:#888; text-align:center; padding:18px;">Скрипты по заданному фильтру не найдены.</div>';
+        return;
+    }
+
+    listEl.innerHTML = filtered.map(s => {
+        const eid = s.entry_id || s.rel_path;
+        const isSel = (eid === activeLuaEntryId);
+        const pCnt = (s.params || []).length;
+        const badgeCol = pCnt > 0 ? '#2ecc71' : '#888';
+        return `
+            <div data-eid="${eid}" onclick="selectLuaScriptForEdit(this.dataset.eid)" style="background:${isSel ? '#261f36' : '#14141a'}; border:1px solid ${isSel ? '#d291ff' : '#2e2e3a'}; border-radius:7px; padding:8px 10px; cursor:pointer;">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                    <span style="color:#f1c40f; font-weight:bold; font-size:0.88em; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${s.title}">${s.title}</span>
+                    <span style="font-size:0.75em; color:${badgeCol}; border:1px solid ${badgeCol}; border-radius:4px; padding:1px 5px; flex-shrink:0;">${pCnt} парам.</span>
+                </div>
+                <div style="color:#888; font-size:0.76em; font-family:monospace; margin-top:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${s.rel_path}">${s.rel_path}</div>
+                ${(s.assigned_units && s.assigned_units.length) ? `<div style="color:#9be7ff; font-size:0.76em; margin-top:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">Юниты: ${s.assigned_units.join(', ')}</div>` : ''}
+            </div>
+        `;
+    }).join('');
+
+    if (autoSelectId) {
+        const up = autoSelectId.toUpperCase();
+        const found = filtered.find(s => (s.linked_ids || []).includes(up)) || filtered[0];
+        if (found) selectLuaScriptForEdit(found.entry_id || found.rel_path);
+    } else if (!activeLuaEntryId || !filtered.some(s => (s.entry_id || s.rel_path) === activeLuaEntryId)) {
+        selectLuaScriptForEdit(filtered[0].entry_id || filtered[0].rel_path);
+    }
+}
+
+function selectLuaScriptForEdit(entryId) {
+    activeLuaEntryId = entryId;
+    const scr = allLuaScriptsCache.find(s => (s.entry_id || s.rel_path) === entryId);
+    if (!scr) return;
+
+    document.querySelectorAll('#lua-scripts-list > div').forEach(el => {
+        const isMatch = (el.dataset.eid === entryId);
+        el.style.background = isMatch ? '#261f36' : '#14141a';
+        el.style.borderColor = isMatch ? '#d291ff' : '#2e2e3a';
+    });
+
+    const edEl = document.getElementById('lua-script-editor');
+    const params = scr.params || [];
+    const unitsHtml = (scr.assigned_units && scr.assigned_units.length)
+        ? `<div style="font-size:0.82em; color:#9be7ff; background:rgba(155,231,255,0.07); border:1px solid rgba(155,231,255,0.25); border-radius:6px; padding:6px 8px;"><b>Назначено юнитам / лидерам:</b> ${scr.assigned_units.join(', ')}</div>`
+        : '';
+
+    let bodyHtml = '';
+    if (params.length > 0) {
+        bodyHtml = params.map(p => {
+            const pRel = p.rel_path || scr.rel_path || '';
+            const inputHtml = (p.type === 'bool')
+                ? `<input type="checkbox" class="lua-param-inp" data-pid="${p.id}" data-relpath="${pRel}" data-ptype="bool" ${p.value ? 'checked' : ''} style="width:18px; height:18px; accent-color:#d291ff; cursor:pointer; flex-shrink:0;">`
+                : `<input type="number" step="any" class="u-edit-input u-edit-num lua-param-inp" data-pid="${p.id}" data-relpath="${pRel}" data-ptype="number" value="${p.value}" style="width:92px; flex-shrink:0;">`;
+            const safeSnippet = (p.code_snippet || '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;');
+            const snippetHtml = safeSnippet
+                ? `<details style="margin-top:4px;"><summary style="cursor:pointer; color:#888; font-size:0.74em; user-select:none;">▸ Показать фрагмент кода Lua</summary><pre style="margin:5px 0 0 0; padding:6px 8px; background:#0d0d12; border:1px solid #262634; border-radius:5px; color:#b8c0d8; font-family:Consolas, monospace; font-size:0.75em; line-height:1.38; overflow-x:auto; white-space:pre;">${safeSnippet}</pre></details>`
+                : '';
+            return `
+                <div style="background:#1b1b24; border:1px solid #323242; border-radius:6px; padding:9px 11px; display:flex; flex-direction:column; gap:4px;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:10px;">
+                        <div style="min-width:0;">
+                            <div style="color:#eee; font-weight:600; font-size:0.9em;">${p.label}</div>
+                            <div style="color:#888; font-size:0.75em; font-family:monospace; margin-top:2px;">📄 ${pRel} : строка ${p.line}</div>
+                            ${p.comment ? `<div style="color:#7bed9f; font-size:0.78em; margin-top:2px;">💬 ${p.comment}</div>` : ''}
+                        </div>
+                        ${inputHtml}
+                    </div>
+                    ${snippetHtml}
+                </div>
+            `;
+        }).join('');
+        const saveLabel = (scr.all_rel_paths && scr.all_rel_paths.length > 1)
+            ? `✔ Сохранить изменения (${scr.all_rel_paths.length} файла)`
+            : `✔ Сохранить изменения в ${scr.filename}`;
+        bodyHtml += `
+            <button type="button" class="btn-back" style="margin-top:6px; width:100%; border-color:#2ecc71; color:#2ecc71; background:rgba(46,204,113,0.14); text-align:center; font-weight:bold;" onclick="saveActiveLuaScript()">
+                ${saveLabel}
+            </button>
+        `;
+    } else if (scr.delegates && scr.delegates.length > 0) {
+        bodyHtml = `
+            <div style="color:#f39c12; font-size:0.88em; background:rgba(243,156,18,0.1); border:1px solid rgba(243,156,18,0.35); border-radius:6px; padding:10px;">
+                Этот скрипт не содержит прямых числовых констант — он делегирует расчёт внешним модулям: <code>${scr.delegates.join(', ')}</code>.
+            </div>
+        `;
+    } else {
+        bodyHtml = `<div style="color:#888; font-size:0.88em; text-align:center; padding:18px;">В этом файле не найдено числовых или логических констант для редактирования.</div>`;
+    }
+
+    const filesHeader = (scr.all_rel_paths && scr.all_rel_paths.length > 1)
+        ? scr.all_rel_paths.join(', ')
+        : scr.rel_path;
+
+    const warnBannerHtml = `
+        <div style="background:rgba(231,76,60,0.12); border:1px solid rgba(231,76,60,0.45); border-left:4px solid #e74c3c; border-radius:6px; padding:9px 11px; color:#f5b7b1; font-size:0.8em; line-height:1.42;">
+            <div style="font-weight:bold; color:#ff7675; margin-bottom:3px;">⚠️ Экспериментальный раздел (ранний тест)</div>
+            Автоматический разбор Lua-скриптов носит приблизительный характер: в сложных модах рядом с нужным бонусом могут отображаться смежные параметры из общих модулей. Некорректная правка способна нарушить работу скрипта в игре. Перед сохранением обязательно проверяйте строку через <b>«▸ Показать фрагмент кода Lua»</b> (резервная копия создаётся автоматически).
+        </div>
+    `;
+
+    const safeDescVal = (scr.desc_text || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const descEditorHtml = scr.desc_id ? `
+        <div style="background:#1b1b24; border:1px solid #323242; border-radius:6px; padding:9px 11px; display:flex; flex-direction:column; gap:5px;">
+            <span style="color:#7bed9f; font-weight:600; font-size:0.86em;">📝 Описание модификатора в игре (${scr.desc_id})</span>
+            <textarea id="lua-mod-desc-inp" rows="2" style="width:100%; box-sizing:border-box; background:#121218; color:#eee; border:1px solid #3c3c4e; border-radius:5px; padding:6px 8px; font-family:inherit; font-size:0.86em; resize:vertical;">${safeDescVal}</textarea>
+        </div>
+    ` : '';
+
+    edEl.innerHTML = `
+        <div style="border-bottom:1px solid #2c2c38; padding-bottom:8px;">
+            <div style="color:#f1c40f; font-weight:bold; font-size:1.05em;">${scr.title}</div>
+            <div style="color:#888; font-size:0.78em; font-family:monospace; margin-top:2px;">Файлы: ${filesHeader} (${scr.encoding})</div>
+        </div>
+        ${warnBannerHtml}
+        ${descEditorHtml}
+        ${unitsHtml}
+        <div style="display:flex; flex-direction:column; gap:8px;">${bodyHtml}</div>
+    `;
+}
+
+async function saveActiveLuaScript() {
+    if (!activeLuaEntryId) return;
+    const scr = allLuaScriptsCache.find(s => (s.entry_id || s.rel_path) === activeLuaEntryId);
+    if (!scr) return;
+    const edits = Array.from(document.querySelectorAll('#lua-script-editor .lua-param-inp')).map(el => ({
+        id: el.dataset.pid,
+        rel_path: el.dataset.relpath || scr.rel_path,
+        value: el.dataset.ptype === 'bool' ? el.checked : el.value
+    }));
+    const descEl = document.getElementById('lua-mod-desc-inp');
+    const desc_edit = (descEl && scr.desc_id)
+        ? { desc_id: scr.desc_id, orig_text: scr.desc_text || '', text: descEl.value }
+        : null;
+    try {
+        const resp = await fetch('/api/save_lua_script', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ rel_path: scr.rel_path, edits, desc_edit })
+        });
+        const res = await resp.json();
+        await uiAlert(res.message);
+        if (res.ok) {
+            const r2 = await fetch('/api/lua_scripts?t=' + Date.now());
+            const d2 = await r2.json();
+            allLuaScriptsCache = d2.scripts || [];
+        if (desc_edit && desc_edit.text !== desc_edit.orig_text) { await reloadCatalogData(); }
+            selectLuaScriptForEdit(activeLuaEntryId);
+        }
+    } catch (e) {
+        await uiAlert('Ошибка сохранения Lua-скрипта: ' + e);
+    }
+}
+
+window.addEventListener('error', (e) => {
+    fetch('/api/report_client_error', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            message: e.message || 'Script error',
+            source: `${e.filename || ''}:${e.lineno || 0}`,
+            stack: e.error?.stack || ''
+        })
+    }).catch(() => {});
+});
+
+window.addEventListener('unhandledrejection', (e) => {
+    fetch('/api/report_client_error', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            message: String(e.reason?.message || e.reason || 'Promise rejection'),
+            source: 'Promise',
+            stack: e.reason?.stack || ''
+        })
+    }).catch(() => {});
+});
+
+async function exportDiagnosticReport() {
+    try {
+        const resp = await fetch('/api/export_diagnostics', { method: 'POST' });
+        const res = await resp.json();
+        if (res.ok) await uiAlert(res.message, 'Диагностический отчёт');
+        else if (res.message && res.message !== 'cancelled') await uiAlert(res.message);
+    } catch (e) {
+        await uiAlert('Не удалось сформировать отчёт: ' + e);
     }
 }
 </script>

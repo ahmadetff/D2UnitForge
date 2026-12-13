@@ -29,6 +29,10 @@ import updater
 import unit_diff_guard
 import batch_detach
 import mqrc_rebuilder
+import lua_mod_parser
+import diagnostics
+
+diagnostics.install_global_hooks(root_cfg.BASE_DIR)
 
 from parsers import (
     OnTheFlyResourceManager,
@@ -207,6 +211,7 @@ _orig_print = builtins.print
 def _tracked_print(*args, **kwargs):
     msg = " ".join(str(a) for a in args).strip()
     if msg:
+        diagnostics.log_line(msg)
         ts = datetime.now().strftime("%H:%M:%S")
         PROGRESS_STATE["logs"].append(f"[{ts}] {msg}")
         if len(PROGRESS_STATE["logs"]) > 40:
@@ -328,13 +333,13 @@ def build_units_metadata():
         donor_by_atk = attack_to_unit.get(atk1_uid)
 
         port_key = ""
-        for cand in (base_uid, uid, name_txt_to_uid.get(name_ref.upper()), donor_by_atk, prev_uid):
+        for cand in (uid, base_uid, name_txt_to_uid.get(name_ref.upper()), donor_by_atk, prev_uid):
             if cand and cand != "G000000000" and cand in RES.portraits_map:
                 port_key = cand
                 break
 
         bat_key = None
-        for cand in (base_uid, uid, donor_by_atk, prev_uid):
+        for cand in (uid, base_uid, donor_by_atk, prev_uid):
             if cand and cand != "G000000000":
                 bat_key = RES.find_best_battle_key(cand)
                 if bat_key:
@@ -699,6 +704,12 @@ class UnitForgeHandler(BaseHTTPRequestHandler):
         return candidates[0]
 
     def do_GET(self):
+        try:
+            self._dispatch_get()
+        except Exception as exc:
+            self._handle_post_error(exc)
+
+    def _dispatch_get(self):
         path = urlparse(self.path).path
 
         if path == "/" or path == "/index.html":
@@ -822,11 +833,22 @@ class UnitForgeHandler(BaseHTTPRequestHandler):
 
         if path == "/api/unit_modifs":
             mreg = custom_unit_modifs.get_unit_modif_registry(DBF_DIR)
+            lua_info = lua_mod_parser.scan_game_lua_scripts(root_cfg.GAME_DIR)
             payload = json.dumps({
                 "has_gumodif": mreg["has_gumodif"],
                 "options": mreg["options"],
+                "has_scripts": lua_info.get("has_scripts", False),
+                "modif_script_map": lua_info.get("modif_script_map", {}),
             }, ensure_ascii=False).encode("utf-8")
             self._send_bytes(payload, "application/json; charset=utf-8")
+            return
+
+        if path == "/api/lua_scripts":
+            from urllib.parse import parse_qs
+            qs = parse_qs(urlparse(self.path).query)
+            modif_id = qs.get("modif_id", [""])[0]
+            data = lua_mod_parser.scan_game_lua_scripts(root_cfg.GAME_DIR, filter_modif_id=modif_id)
+            self._send_bytes(json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
             return
 
         if path == "/api/ext_attack_cols":
@@ -970,6 +992,7 @@ class UnitForgeHandler(BaseHTTPRequestHandler):
     def _handle_post_error(self, exc):
         import traceback
         tb_str = traceback.format_exc()
+        diagnostics.record_exception(f"{self.command} {self.path}", exc, tb_str)
         _orig_print(tb_str)
         set_progress(False)
         if isinstance(exc, PermissionError) or getattr(exc, "errno", None) == 13 or "Permission denied" in str(exc):
@@ -1322,6 +1345,57 @@ class UnitForgeHandler(BaseHTTPRequestHandler):
                 self._send_bytes(resp, "application/json; charset=utf-8", status=200 if res.get("ok") else 400)
             except Exception as exc:
                 self._handle_post_error(exc)
+            return
+
+        if path == "/api/save_lua_script":
+            try:
+                content_len = int(self.headers.get("Content-Length", 0))
+                raw_body = self.rfile.read(content_len).decode("utf-8")
+                payload = json.loads(raw_body)
+                desc_edit = payload.get("desc_edit")
+                ok, msg = lua_mod_parser.save_lua_script_edits(
+                    root_cfg.GAME_DIR,
+                    payload.get("rel_path", ""),
+                    payload.get("edits") or [],
+                    desc_edit,
+                )
+                if ok and isinstance(desc_edit, dict) and desc_edit.get("text") != desc_edit.get("orig_text"):
+                    build_units_metadata()
+                resp = json.dumps({"ok": ok, "message": msg}, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(resp, "application/json; charset=utf-8", status=200 if ok else 400)
+            except Exception as exc:
+                self._handle_post_error(exc)
+            return
+
+        if path == "/api/report_client_error":
+            content_len = int(self.headers.get("Content-Length", 0))
+            raw_body = self.rfile.read(content_len).decode("utf-8") if content_len > 0 else "{}"
+            diagnostics.record_client_error(json.loads(raw_body))
+            self._send_bytes(b'{"ok":true}', "application/json; charset=utf-8")
+            return
+
+        if path == "/api/export_diagnostics":
+            import tkinter as tk
+            from tkinter import filedialog
+            zip_name, zip_bytes = diagnostics.build_diagnostic_bundle(root_cfg, len(UNITS_CACHE))
+            tk_root = tk.Tk()
+            tk_root.withdraw()
+            tk_root.attributes("-topmost", True)
+            save_path = filedialog.asksaveasfilename(
+                title="Сохранить диагностический отчёт об ошибке",
+                initialdir=root_cfg.BASE_DIR,
+                initialfile=zip_name,
+                defaultextension=".zip",
+                filetypes=[("ZIP архив отчёта", "*.zip")],
+            )
+            tk_root.destroy()
+            if not save_path:
+                self._send_bytes(json.dumps({"ok": False, "message": "cancelled"}).encode("utf-8"), "application/json; charset=utf-8")
+                return
+            with open(save_path, "wb") as zf_out:
+                zf_out.write(zip_bytes)
+            resp = json.dumps({"ok": True, "message": f"Отчёт сохранён:\n{save_path}\n\nПрикрепите этот ZIP-файл к сообщению об ошибке."}, ensure_ascii=False).encode("utf-8")
+            self._send_bytes(resp, "application/json; charset=utf-8")
             return
 
         if path == "/api/apply_update":
@@ -2490,6 +2564,9 @@ def save_edited_unit(payload):
 
             if "INFINITE" in t_att.field_names and "infinite" in a_edit:
                 ow_fields["INFINITE"] = bool(a_edit.get("infinite"))
+
+            if "CRIT_HIT" in t_att.field_names and "crit_hit" in a_edit:
+                ow_fields["CRIT_HIT"] = bool(a_edit.get("crit_hit"))
 
             cur_c_ow = int(ow_fields.get("CLASS") if "CLASS" in ow_fields else (src_a["CLASS"] or 1))
             if cur_c_ow != 24:

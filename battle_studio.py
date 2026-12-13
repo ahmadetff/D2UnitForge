@@ -2368,6 +2368,30 @@ def _send_json(handler, obj, status=200):
     handler._send_bytes(raw, "application/json; charset=utf-8", status=status)
 
 
+def _save_webp_safe(frames: list[Image.Image], out_buf: io.BytesIO, duration: int = 90):
+    """Сохраняет многокадровый WEBP, предварительно выравнивая размеры всех кадров."""
+    if not frames:
+        return
+    max_w = max(max(1, fr.width) for fr in frames)
+    max_h = max(max(1, fr.height) for fr in frames)
+    norm_frames = []
+    for fr in frames:
+        rgba = fr.convert("RGBA")
+        if rgba.size == (max_w, max_h):
+            norm_frames.append(rgba)
+        else:
+            canv = Image.new("RGBA", (max_w, max_h), (0, 0, 0, 0))
+            canv.paste(rgba, ((max_w - rgba.width) // 2, (max_h - rgba.height) // 2))
+            norm_frames.append(canv)
+    if len(norm_frames) > 1:
+        norm_frames[0].save(
+            out_buf, format="WEBP", save_all=True,
+            append_images=norm_frames[1:], duration=duration, loop=0
+        )
+    else:
+        norm_frames[0].save(out_buf, format="WEBP")
+
+
 def handle_get(handler, path: str) -> bool:
     """Обрабатывает GET-запросы Battle Studio. Возвращает True, если маршрут обработан."""
     studio_dir = _get_studio_dir()
@@ -2484,10 +2508,7 @@ def handle_get(handler, path: str) -> bool:
                 if layer_frames:
                     out_buf = io.BytesIO()
                     if len(layer_frames) > 1:
-                        layer_frames[0].save(
-                            out_buf, format="WEBP", save_all=True,
-                            append_images=layer_frames[1:], duration=80, loop=0
-                        )
+                        _save_webp_safe(layer_frames, out_buf, duration=80)
                         data_url = "data:image/webp;base64," + base64.b64encode(out_buf.getvalue()).decode("ascii")
                     else:
                         layer_frames[0].save(out_buf, format="PNG")
@@ -2517,29 +2538,23 @@ def handle_get(handler, path: str) -> bool:
         mgr = OnTheFlyResourceManager()
         mgr._index_batunits(batunits_ff)
 
-        ff = cue.GraphicsFfHandler(Path(batunits_ff))
-        idx_id = ff._find_system_file("INDEX.OPT")
-        anims_id = ff._find_system_file("ANIMS.OPT")
-        idx_d = bytes(ff.active_records[idx_id]["raw_block"][:ff.active_records[idx_id]["size"]])
-        anm_d = bytes(ff.active_records[anims_id]["raw_block"][:ff.active_records[anims_id]["size"]])
+        uid_cands = [t_uid]
+        if t_uid.startswith("G000") and len(t_uid) >= 10:
+            u_tail = t_uid[4:]
+            uid_cands.extend([f"G001{u_tail}", f"G002{u_tail}", f"G003{u_tail}"])
+
+        all_slice_keys = sorted(mgr.bat_slices.keys())
+        eff_bat_uid = next((c for c in uid_cands if any(k.startswith(c) for k in all_slice_keys)), t_uid)
 
         anims = []
-        n_i = cue.read_u32(idx_d, 0)
-        p_i = 4
-        for _ in range(n_i):
-            fid_i = cue.read_u32(idx_d, p_i)
-            p_i += 4
-            nm_i, p_i = cue.read_cstring(idx_d, p_i)
-            off_i, _ = struct.unpack_from("<II", idx_d, p_i)
-            p_i += 8
-            up = nm_i.upper()
-            if fid_i == 0xFFFFFFFF and up.startswith(t_uid):
-                tail = up[len(t_uid):]
+        for up in all_slice_keys:
+            if up.startswith(eff_bat_uid):
+                tail = up[len(eff_bat_uid):]
                 action_code = tail[:4]
                 layer_kind = tail[4:5]   # 'A' = графика/эффект, 'S' = тень
                 layer_num = tail[5:6]    # '1' = основной, '2' = доп. эффект
                 is_bat_shadow = (layer_kind == "S")
-                f_cnt = cue.read_u32(anm_d, off_i) if off_i + 4 <= len(anm_d) else 0
+                f_cnt = len(mgr.bat_slices.get(up) or [])
                 is_eff = (not is_bat_shadow) and (layer_num == "2" or action_code in ("TUCH", "HEFF"))
                 layer_frames = _render_bat_layer(up, mgr.bat_raw, {}, mgr.bat_slices, is_effect=is_eff)
                 data_url = ""
@@ -2558,10 +2573,7 @@ def handle_get(handler, path: str) -> bool:
                         frame_urls.append("data:image/png;base64," + base64.b64encode(fb.getvalue()).decode("ascii"))
                     u_buf = io.BytesIO()
                     if len(rendered_list) > 1:
-                        rendered_list[0].save(
-                            u_buf, format="WEBP", save_all=True,
-                            append_images=rendered_list[1:], duration=85, loop=0
-                        )
+                        _save_webp_safe(rendered_list, u_buf, duration=85)
                         data_url = "data:image/webp;base64," + base64.b64encode(u_buf.getvalue()).decode("ascii")
                     else:
                         data_url = frame_urls[0]
@@ -2574,7 +2586,7 @@ def handle_get(handler, path: str) -> bool:
                         "frame_urls": frame_urls,
                     })
 
-        del ff, idx_d, anm_d, mgr
+        del mgr
         gc.collect()
         anims.sort(key=lambda x: x["suffix"])
 
@@ -2592,7 +2604,7 @@ def handle_get(handler, path: str) -> bool:
                 i_img = bytes(iff.active_records[i_img_id]["raw_block"][:iff.active_records[i_img_id]["size"]])
                 i_anm = bytes(iff.active_records[i_anm_id]["raw_block"][:iff.active_records[i_anm_id]["size"]])
 
-                iso_seqs = {}
+                all_iso_seqs = {}
                 iso_frames_meta = {}
                 cnt_i = cue.read_u32(i_idx, 0)
                 pi = 4
@@ -2603,10 +2615,13 @@ def handle_get(handler, path: str) -> bool:
                     off_i, _ = struct.unpack_from("<II", i_idx, pi)
                     pi += 8
                     up_i = nm_i.upper()
-                    if fid_i == 0xFFFFFFFF and up_i.startswith(t_uid):
-                        iso_seqs[up_i] = off_i
-                    elif fid_i != 0xFFFFFFFF:
+                    if fid_i == 0xFFFFFFFF:
+                        all_iso_seqs[up_i] = off_i
+                    else:
                         iso_frames_meta[up_i] = (fid_i, off_i)
+
+                eff_iso_uid = next((c for c in uid_cands if any(k.startswith(c) for k in all_iso_seqs)), t_uid)
+                iso_seqs = {k: v for k, v in all_iso_seqs.items() if k.startswith(eff_iso_uid)}
 
                 iso_atlases = {}
                 def _render_iso_single_frame(fn_up: str, is_sh: bool = False):
@@ -2668,7 +2683,7 @@ def handle_get(handler, path: str) -> bool:
                     return res
 
                 for seq_k, seq_o in sorted(iso_seqs.items()):
-                    tail_i = seq_k[len(t_uid):]
+                    tail_i = seq_k[len(eff_iso_uid):]
                     if not tail_i:
                         continue
                     seq_fn_list = _read_seq_names(seq_o)
@@ -2695,10 +2710,7 @@ def handle_get(handler, path: str) -> bool:
                     if comp_frames:
                         ub = io.BytesIO()
                         if len(comp_frames) > 1:
-                            comp_frames[0].save(
-                                ub, format="WEBP", save_all=True,
-                                append_images=comp_frames[1:], duration=100, loop=0
-                            )
+                            _save_webp_safe(comp_frames, ub, duration=100)
                             d_url = "data:image/webp;base64," + base64.b64encode(ub.getvalue()).decode("ascii")
                         else:
                             d_url = f_urls[0]
