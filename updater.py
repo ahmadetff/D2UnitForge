@@ -9,7 +9,7 @@ import subprocess
 import urllib.request
 import urllib.error
 
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.5.0"
 GITHUB_REPO = "ahmadetff/D2UnitForge"  # Укажите ваш логин/репозиторий на GitHub
 
 PROTECTED_NAMES = {

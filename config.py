@@ -70,6 +70,7 @@ TRACKED_GAME_FILES = [
     ("Globals", "Tglobal.dbf"),
     ("Globals", "GRace.dbf"),
     ("Globals", "Gbuild.DBF"),
+    ("Globals", "GbuiList.dbf"),
     ("Globals", "Gimmu.dbf"),
     ("Globals", "GimmuC.dbf"),
     ("Globals", "GUmodif.dbf"),
@@ -81,6 +82,11 @@ TRACKED_GAME_FILES = [
     ("Imgs", "Faces.ff"),
     ("Imgs", "BatUnits.ff"),
     ("Imgs", "ISOUnit.ff"),
+    ("Imgs", "IconBld.ff"),
+    ("Imgs", "Capital.ff"),
+    ("Imgs", "capital.dat"),
+    ("Interf", "Interf.ff"),
+    ("Interf", "Interf.dlg"),
     ("Sounds", "Battle.wdt"),
     ("Sounds", "Midgard.wdb"),
 ]
@@ -123,8 +129,43 @@ def _copy_tracked_files_to(target_dir, game_root, prefer_orig=False, dbf_only=Fa
             shutil.copy2(src_file, os.path.join(dst_sub, real_name))
 
 
+def _backfill_missing_tracked_files(target_dir, game_root, b_root, prefer_orig=True):
+    """Докладывает в защищённый бэкап только те файлы из TRACKED_GAME_FILES, которых в нём ещё нет."""
+    added = []
+    other_backups = sorted([
+        os.path.join(b_root, d) for d in os.listdir(b_root)
+        if os.path.isdir(os.path.join(b_root, d)) and os.path.join(b_root, d) != target_dir
+    ]) if os.path.isdir(b_root) else []
+
+    for sub_dir, fname in TRACKED_GAME_FILES:
+        dst_sub = os.path.join(target_dir, sub_dir)
+        if _find_case_insensitive_file(dst_sub, fname):
+            continue
+
+        src_file = None
+        if prefer_orig:
+            src_file = _find_case_insensitive_file(os.path.join(game_root, sub_dir), fname + ".orig")
+        if not src_file:
+            for ob in other_backups:
+                cand = _find_case_insensitive_file(os.path.join(ob, sub_dir), fname)
+                if cand and os.path.isfile(cand):
+                    src_file = cand
+                    break
+        if not src_file:
+            src_file = _find_case_insensitive_file(os.path.join(game_root, sub_dir), fname)
+
+        if src_file and os.path.isfile(src_file):
+            os.makedirs(dst_sub, exist_ok=True)
+            real_name = os.path.basename(src_file)
+            if real_name.lower().endswith(".orig"):
+                real_name = real_name[:-5]
+            shutil.copy2(src_file, os.path.join(dst_sub, real_name))
+            added.append(f"{sub_dir}/{real_name}")
+    return added
+
+
 def ensure_zero_backup(game_root_dir=None):
-    """Создаёт нулевой бэкап в папке игры, если его ещё нет. Никогда не перезаписывает."""
+    """Создаёт нулевой бэкап и докладывает в него недостающие новые отслеживаемые файлы без перезаписи существующих."""
     game_root = os.path.normpath(game_root_dir) if game_root_dir else os.path.dirname(DBF_DIR)
     if not os.path.isdir(os.path.join(game_root, "Globals")):
         return None
@@ -132,9 +173,12 @@ def ensure_zero_backup(game_root_dir=None):
     os.makedirs(b_root, exist_ok=True)
     zero_dir = os.path.join(b_root, ZERO_BACKUP_NAME)
     if os.path.exists(zero_dir):
+        added = _backfill_missing_tracked_files(zero_dir, game_root, b_root, prefer_orig=True)
+        if added:
+            print(f"В нулевой бэкап добавлены недостающие файлы ({len(added)}): {', '.join(added)}")
         return zero_dir
 
-    print("Создаём нулевой эталонный бэкап (Globals, Imgs, Sounds)...")
+    print("Создаём нулевой эталонный бэкап (Globals, Imgs, Interf, Sounds)...")
     os.makedirs(zero_dir, exist_ok=True)
     _copy_tracked_files_to(zero_dir, game_root, prefer_orig=True)
     ts_human = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
@@ -150,7 +194,7 @@ def ensure_zero_backup(game_root_dir=None):
 
 
 def ensure_pre_detach_backup(game_root_dir=None, details_text="Состояние файлов игры до авто-разделения BASE_UNIT"):
-    """Создаёт несгораемый защищённый бэкап перед авто-детачем, если его ещё нет."""
+    """Создаёт несгораемый защищённый бэкап перед авто-детачем и дополняет его недостающими файлами."""
     game_root = os.path.normpath(game_root_dir) if game_root_dir else os.path.dirname(DBF_DIR)
     if not os.path.isdir(os.path.join(game_root, "Globals")):
         return None
@@ -159,6 +203,7 @@ def ensure_pre_detach_backup(game_root_dir=None, details_text="Состояни�
     os.makedirs(b_root, exist_ok=True)
     detach_dir = os.path.join(b_root, PROTECTED_DETACH_BACKUP_NAME)
     if os.path.exists(detach_dir):
+        _backfill_missing_tracked_files(detach_dir, game_root, b_root, prefer_orig=False)
         return detach_dir
 
     print("Создаём защищённый бэкап перед авто-разделением юнитов (0001_PRE_AUTODETACH)...")

@@ -1034,6 +1034,10 @@
             <button id="btn-mods" class="drawer-btn" onclick="openModManager()" title="Менеджер модов: упаковка изменений и установка модов">
                 <span>📦 Моды</span>
             </button>
+            <button id="btn-plugins" class="drawer-btn" onclick="openPluginManager()" title="Менеджер плагинов: включение, отключение и перезагрузка модулей (папка plugins)">
+                <span>🧩 Плагины</span>
+                <span id="d2uf-pm-count" style="font-size:0.78em; color:#888; font-family:monospace;"></span>
+            </button>
             <button id="btn-csv-sync" class="drawer-btn" onclick="openCsvSyncModal()" title="Массовый экспорт и импорт баланса через CSV (Excel / Google Таблицы)">
                 <span>📊 CSV Баланс</span>
             </button>
@@ -4550,6 +4554,22 @@
 
         <div id="mods-dir-subtitle" style="color:#888; font-size:0.8em; font-family:monospace;"></div>
         <div id="mod-list-container" style="display:flex; flex-direction:column; gap:8px; overflow-y:auto; max-height:42vh; padding-right:4px;"></div>
+    </div>
+</div>
+
+<div class="save-choice-overlay" id="plugin-manager-modal" style="z-index: 263;" onclick="if(event.target===this) closePluginManager()">
+    <div class="save-choice-box" style="width: 640px; max-height: 85vh;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; border-bottom:1px solid #2c2c38; padding-bottom:10px;">
+            <span style="color:#f1c40f; font-weight:bold; font-size:1.15em;">🧩 Менеджер плагинов (папка plugins)</span>
+            <div style="display:flex; gap:8px;">
+                <button class="btn-back" style="margin-top:0; padding:4px 10px; font-size:0.84em; border-color:#2ecc71; color:#2ecc71; background:rgba(46,204,113,0.14);" onclick="reloadAllPluginsUI()">🔄 Перезагрузить все</button>
+                <button class="btn-back" style="margin-top:0; padding:4px 10px;" onclick="closePluginManager()">✕</button>
+            </div>
+        </div>
+        <div id="plugin-list-container" style="display:flex; flex-direction:column; gap:8px; overflow-y:auto; max-height:54vh; padding-right:4px;"></div>
+        <div style="color:#888; font-size:0.82em; text-align:center;">
+            Поместите .py файлы плагинов в папку <code>plugins</code> рядом с программой. После переключения страница обновится.
+        </div>
     </div>
 </div>
 

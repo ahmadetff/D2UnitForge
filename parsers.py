@@ -1,4 +1,4 @@
-import struct, os, io, base64, json
+import struct, os, io, base64, json, re
 from operator import itemgetter
 from PIL import Image
 from dbfread import DBF
@@ -1096,6 +1096,155 @@ def _get_cached_unit_faces():
         CAPITAL_MEDIA_CACHE["faces"] = parse_simple_png_ff(FACES_FF, strip_suffix="FACE") if os.path.exists(FACES_FF) else {}
     return CAPITAL_MEDIA_CACHE["faces"]
 
+def _parse_build_trees_data():
+    interf_dir = os.path.join(os.path.dirname(DBF_DIR), "Interf")
+    dlg_path = os.path.join(interf_dir, "Interf.dlg")
+    ff_path = os.path.join(interf_dir, "Interf.ff")
+    if not os.path.isfile(dlg_path) or not os.path.isfile(ff_path):
+        return {}
+
+    with open(dlg_path, "r", encoding="cp1251", errors="ignore") as f:
+        dlg_txt = f.read()
+
+    race_codes = {"H": "HUMAN", "M": "DWARF", "E": "HERETIC", "U": "UNDEAD", "F": "ELF"}
+    branch_keys = ("FIGHTER", "ARCHER", "MAGE", "SUPPORT", "OTHER", "SPECIAL")
+    trees = {}
+    needed_sprites = set()
+
+    for m_dlg in re.finditer(r"DIALOG\s+(DLG_([HMFUE])_([A-Z0-9_]+)),([^\r\n]+)\r?\nBEGIN([\s\S]*?)\r?\nEND", dlg_txt):
+        r_letter = m_dlg.group(2)
+        b_raw = m_dlg.group(3).upper()
+        b_type = next((bk for bk in branch_keys if b_raw.startswith(bk)), "")
+        if not b_type:
+            continue
+        if b_type == "OTHER":
+            b_type = "SUPPORT"
+
+        hdr_parts = [x.strip() for x in m_dlg.group(4).split(",")]
+        dlg_w = int(hdr_parts[2]) if len(hdr_parts) > 2 and hdr_parts[2].isdigit() else 419
+        dlg_h = int(hdr_parts[3]) if len(hdr_parts) > 3 and hdr_parts[3].isdigit() else 600
+        bg_sprite = hdr_parts[4].upper() if len(hdr_parts) > 4 else ""
+        if bg_sprite:
+            needed_sprites.add(bg_sprite)
+
+        slots, texts = {}, {}
+        for ln in m_dlg.group(5).splitlines():
+            ln_s = ln.strip()
+            m_img = re.match(r"IMAGE\s+IMG_(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)", ln_s)
+            if m_img:
+                num = int(m_img.group(1))
+                x1, y1, x2, y2 = map(int, m_img.group(2, 3, 4, 5))
+                slots[num] = {"build_id": f"g000bb{num:04d}", "x": x1, "y": y1, "w": x2 - x1, "h": y2 - y1}
+                continue
+            m_txt = re.match(r"TEXT\s+TXT_(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)", ln_s)
+            if m_txt:
+                num = int(m_txt.group(1))
+                tx1, ty1, tx2, ty2 = map(int, m_txt.group(2, 3, 4, 5))
+                texts[num] = {"tx": tx1, "ty": ty1, "tw": tx2 - tx1, "th": ty2 - ty1}
+
+        for num, sl in slots.items():
+            if num in texts:
+                sl.update(texts[num])
+
+        race_key = race_codes[r_letter]
+        trees.setdefault(race_key, {})[b_type] = {
+            "width": dlg_w, "height": dlg_h, "bg_sprite": bg_sprite, "bg_b64": "",
+            "slots": list(slots.values()),
+        }
+
+    if needed_sprites:
+        ff_raw = open(ff_path, "rb").read()
+        p0, bl = 0x1C, {}
+        while p0 <= len(ff_raw) - 28 and ff_raw[p0:p0 + 4] == b"MQRC":
+            uid, sz, rsz, act = struct.unpack_from("<IIII", ff_raw, p0 + 8)
+            if act == 1:
+                bl[uid] = ff_raw[p0 + 28:p0 + 28 + sz]
+            p0 += 28 + max(sz, rsz)
+
+        fl = bl.get(2, b"")
+        name_to_uid, raw_pngs = {}, {}
+        if fl:
+            cnt, = struct.unpack_from("<I", fl, 0)
+            for i in range(cnt):
+                rec = fl[4 + i * 260:4 + (i + 1) * 260]
+                if len(rec) < 260:
+                    break
+                sname = rec[:256].split(b"\x00")[0].decode("ascii", errors="ignore").upper()
+                f_uid, = struct.unpack_from("<I", rec, 256)
+                name_to_uid[sname] = f_uid
+                if sname.endswith(".PNG") and f_uid in bl and bl[f_uid].startswith(b"\x89PNG"):
+                    raw_pngs[f_uid] = bl[f_uid]
+
+        idx_uid = next((u for n, u in name_to_uid.items() if n.endswith("INDEX.OPT")), None)
+        opt_uid = next((u for n, u in name_to_uid.items() if n.endswith("IMAGES.OPT")), None)
+        idx_data = bl.get(idx_uid, b"") if idx_uid else b""
+        img_opt = bl.get(opt_uid, b"") if opt_uid else b""
+
+        target_meta = {}
+        if idx_data:
+            icnt, = struct.unpack_from("<I", idx_data, 0)
+            ip = 4
+            for _ in range(icnt):
+                if ip + 4 > len(idx_data):
+                    break
+                p_uid, = struct.unpack_from("<I", idx_data, ip)
+                ip += 4
+                end = idx_data.find(b"\x00", ip)
+                if end == -1:
+                    break
+                rname = idx_data[ip:end].decode("ascii", errors="ignore").upper()
+                ip = end + 1
+                off, _ = struct.unpack_from("<II", idx_data, ip)
+                ip += 8
+                if rname in needed_sprites and p_uid in raw_pngs:
+                    target_meta[rname] = (p_uid, off)
+
+        decoded_atl = {}
+        sprite_b64 = {}
+        sprite_sizes = {}
+        for rname in needed_sprites:
+            if rname in target_meta:
+                p_uid, off = target_meta[rname]
+                ptr = off + 1035
+                if ptr + 4 <= len(img_opt):
+                    fcnt, = struct.unpack_from("<I", img_opt, ptr)
+                    ptr += 4
+                    if p_uid not in decoded_atl:
+                        decoded_atl[p_uid] = remove_magenta(Image.open(io.BytesIO(raw_pngs[p_uid])))
+                    atl = decoded_atl[p_uid]
+                    for _ in range(fcnt):
+                        fe = img_opt.find(b"\x00", ptr)
+                        fn = img_opt[ptr:fe].decode("ascii", errors="ignore").upper()
+                        ptr = fe + 1
+                        pcnt, cw, ch = struct.unpack_from("<III", img_opt, ptr)
+                        ptr += 12
+                        if fn == rname:
+                            canv = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+                            for _ in range(pcnt):
+                                dx, dy, sx, sy, w, h = struct.unpack_from("<6I", img_opt, ptr)
+                                ptr += 24
+                                canv.paste(atl.crop((sx, sy, sx + w, sy + h)), (dx, dy))
+                            out_b = io.BytesIO()
+                            canv.save(out_b, format="PNG")
+                            sprite_b64[rname] = "data:image/png;base64," + base64.b64encode(out_b.getvalue()).decode("ascii")
+                            sprite_sizes[rname] = (cw, ch)
+                            break
+                        ptr += pcnt * 24
+            elif f"{rname}.PNG" in name_to_uid and name_to_uid[f"{rname}.PNG"] in raw_pngs:
+                im_bg = remove_magenta(Image.open(io.BytesIO(raw_pngs[name_to_uid[f"{rname}.PNG"]])))
+                out_b = io.BytesIO()
+                im_bg.save(out_b, format="PNG")
+                sprite_b64[rname] = "data:image/png;base64," + base64.b64encode(out_b.getvalue()).decode("ascii")
+                sprite_sizes[rname] = im_bg.size
+
+        for r_dict in trees.values():
+            for br in r_dict.values():
+                br["bg_b64"] = sprite_b64.get(br["bg_sprite"], "")
+                if br["bg_sprite"] in sprite_sizes:
+                    br["width"], br["height"] = sprite_sizes[br["bg_sprite"]]
+
+    return trees
+
 
 def parse_capitals_data(lazy_media=False):
     tglobal = load_dbf_data(TGLOBAL_DBF)
@@ -1369,8 +1518,12 @@ def parse_capitals_data(lazy_media=False):
     for s_list in soldiers_by_race.values():
         s_list.sort(key=lambda x: (x["level"], x["name"]))
     leaders_pool.sort(key=lambda x: x["name"])
+    import build_tree_editor as bte
     capitals["_soldiers"] = soldiers_by_race
     capitals["_leaders"] = leaders_pool
+    capitals["_build_trees"] = _parse_build_trees_data()
+    capitals["_build_tree_assets"] = bte.get_build_tree_assets()
+    capitals["_all_bld_icons"] = sorted(_get_cached_bld_icons().keys())
 
     return capitals
 

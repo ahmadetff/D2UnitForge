@@ -404,6 +404,9 @@
       if (builtSet.has(bid)) node.classList.add('built');
       else if (b && (b.conflicts || []).some(c => builtSet.has(c))) node.classList.add('conflict');
     });
+    if (typeof renderGameBuildTree === 'function' && treePanelMode === 'tree') {
+      renderGameBuildTree();
+    }
   }
 
   const CAP_TO_RACE_ID = {
@@ -674,7 +677,513 @@
     document.getElementById('info-modal').style.display = 'none';
   }
 
+  let treePanelMode = 'tree';
+  let activeGameBranch = 'FIGHTER';
+  const GAME_BRANCH_TABS = [
+    { key: 'FIGHTER', label: '⚔️ Воины' },
+    { key: 'ARCHER',  label: '🏹 Стрелки' },
+    { key: 'MAGE',    label: '🔮 Маги' },
+    { key: 'SUPPORT', label: '🏛️ Прочее' },
+    { key: 'SPECIAL', label: '✨ Поддержка' }
+  ];
+
+  function setTreePanelMode(mode) {
+    treePanelMode = mode;
+    const btnT = document.getElementById('btn-view-game-tree');
+    const btnG = document.getElementById('btn-view-grid-tree');
+    const contT = document.getElementById('game-tree-container');
+    const contG = document.getElementById('grid-tree-container');
+    if (!btnT || !btnG || !contT || !contG) return;
+    btnT.classList.toggle('active', mode === 'tree');
+    btnG.classList.toggle('active', mode === 'grid');
+    contT.style.display = (mode === 'tree') ? 'flex' : 'none';
+    contG.style.display = (mode === 'grid') ? 'block' : 'none';
+    if (mode === 'tree') renderGameBuildTree();
+  }
+
+  let treeEditMode = false;
+  let editBranchesCache = [];
+  let deletedBidsCache = [];
+  let branchSnapshotBeforeEdit = null;
+  let newSlotCounter = 1;
+  let mirroredBranchTileUrl = '';
+
+  function discardUnsavedTreeEdits() {
+    if (branchSnapshotBeforeEdit && DATA._build_trees && DATA._build_trees[currentRace]) {
+      DATA._build_trees[currentRace][activeGameBranch] = JSON.parse(JSON.stringify(branchSnapshotBeforeEdit));
+    }
+    branchSnapshotBeforeEdit = null;
+    editBranchesCache = [];
+    deletedBidsCache = [];
+  }
+
+  function getSlotAnchors(sl) {
+    return {
+      T: { x: sl.x + 39, y: sl.y + 18 },
+      B: { x: sl.x + 39, y: sl.y + 68 },
+      L: { x: sl.x + 14, y: sl.y + 43 },
+      R: { x: sl.x + 64, y: sl.y + 43 }
+    };
+  }
+
+  function findBestAnchorPair(parent, child) {
+    const pAnch = getSlotAnchors(parent), cAnch = getSlotAnchors(child);
+    let best = null, bestDist = Infinity;
+    for (const pk of ['B', 'L', 'R', 'T']) {
+      for (const ck of ['T', 'L', 'R', 'B']) {
+        const p1 = pAnch[pk], p2 = cAnch[ck];
+        const d = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+        if (d < bestDist) {
+          bestDist = d;
+          best = { from: parent.build_id, to: child.build_id, pPort: pk, cPort: ck, x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y };
+        }
+      }
+    }
+    return best;
+  }
+
+  function computeAutoBranches(slots, bldById) {
+    const slotMap = Object.fromEntries(slots.map(s => [s.build_id.toLowerCase(), s]));
+    const list = [];
+    slots.forEach(child => {
+      const meta = bldById[child.build_id.toLowerCase()] || {};
+      const reqId = (child.req !== undefined ? child.req : (meta.req || '')).toLowerCase();
+      if (!reqId || reqId === 'g000000000') return;
+      const parent = slotMap[reqId];
+      if (!parent || parent === child) return;
+      const best = findBestAnchorPair(parent, child);
+      if (best) list.push(best);
+    });
+    return list;
+  }
+
+  function ensureMirroredBranchUrl(branchUrl, onReady) {
+    if (mirroredBranchTileUrl || !branchUrl) return;
+    const img = new Image();
+    img.onload = () => {
+      const cvs = document.createElement('canvas');
+      cvs.width = img.width; cvs.height = img.height * 2;
+      const ctx = cvs.getContext('2d');
+      ctx.drawImage(img, 0, 0);
+      ctx.save(); ctx.translate(0, img.height * 2); ctx.scale(1, -1); ctx.drawImage(img, 0, 0); ctx.restore();
+      mirroredBranchTileUrl = cvs.toDataURL('image/png');
+      if (onReady) onReady();
+    };
+    img.src = branchUrl;
+  }
+
+  function toggleTreeEditMode() {
+    if (treeEditMode) {
+      discardUnsavedTreeEdits();
+      treeEditMode = false;
+      renderGameBuildTree();
+      return;
+    }
+    treeEditMode = true;
+    deletedBidsCache = [];
+    const raceData = DATA[currentRace] || { buildings: [] };
+    const branch = ((DATA._build_trees || {})[currentRace] || {})[activeGameBranch];
+    branchSnapshotBeforeEdit = branch ? JSON.parse(JSON.stringify(branch)) : null;
+    const bldById = Object.fromEntries((raceData.buildings || []).map(b => [b.bid.toLowerCase(), b]));
+    (branch?.slots || []).forEach(sl => {
+      const meta = bldById[sl.build_id.toLowerCase()] || {};
+      if (sl.req === undefined) sl.req = meta.req || '';
+      if (sl.title === undefined) sl.title = meta.title || sl.build_id.toUpperCase();
+      if (sl.desc === undefined) sl.desc = meta.desc || '';
+      if (sl.level === undefined) sl.level = meta.level || 1;
+      if (sl.gold === undefined) sl.gold = meta.gold || 200;
+      if (sl.icon === undefined) sl.icon = meta.icon || '';
+      if (sl.unit_id === undefined) {
+        const recs = Array.isArray(meta.recruits) ? meta.recruits : [];
+        const evs = (Array.isArray(meta.evos) && meta.evos.length > 0) ? meta.evos : (meta.evo ? [meta.evo] : []);
+        sl.unit_id = (recs[0] && recs[0].uid) ? recs[0].uid : ((evs[0] && evs[0].to_uid) ? evs[0].to_uid : '');
+      }
+    });
+    editBranchesCache = branch ? computeAutoBranches(branch.slots || [], bldById) : [];
+    renderGameBuildTree();
+  }
+  function addNewTreeSlot() {
+    const branch = ((DATA._build_trees || {})[currentRace] || {})[activeGameBranch];
+    if (!branch) return;
+    if (!Array.isArray(branch.slots)) branch.slots = [];
+    const defaultLvl = (activeGameBranch === 'SPECIAL') ? 1 : 2;
+    const offset = (branch.slots.length % 4) * 18;
+    const nx = 170 + offset, ny = 240 + offset;
+    branch.slots.push({
+      build_id: `NEW_${newSlotCounter++}`, is_new: true, x: nx, y: ny, w: 77, h: 74,
+      tx: nx - 13, ty: ny + 80, tw: 100, th: 16, title: 'Новая постройка', desc: '',
+      level: defaultLvl, gold: 250, req: '', icon: '', donor_icon: '', unit_id: ''
+    });
+    renderGameBuildTree();
+  }
+
+  function detachConnector(toBuildId) {
+    const branch = ((DATA._build_trees || {})[currentRace] || {})[activeGameBranch];
+    if (!branch) return;
+    const target = (branch.slots || []).find(s => s.build_id.toLowerCase() === toBuildId.toLowerCase());
+    if (target) {
+      target.req = '';
+      if (activeGameBranch !== 'SPECIAL' && Number(target.level || 1) < 2) {
+        target.level = 2;
+      }
+    }
+    const bldById = Object.fromEntries(((DATA[currentRace] || {}).buildings || []).map(b => [b.bid.toLowerCase(), b]));
+    editBranchesCache = computeAutoBranches(branch.slots || [], bldById);
+    renderGameBuildTree();
+  }
+
+  let setupSlotIdx = -1, setupSelectedIcon = '', setupSelectedUnit = '', setupUnitAllRaces = false, setupSlotIsSmall = true, setupSizeLocked = false;
+
+  function resolveSlotExpectedSize(branch, sl) {
+    const allUnits = Object.values(DATA._soldiers || {}).flat();
+    const findUnit = (uid) => allUnits.find(u => u.uid.toUpperCase() === String(uid || '').toUpperCase());
+    const reqId = String(sl.req || '').toLowerCase();
+    if (reqId && reqId !== 'g000000000') {
+      const parentSlot = (branch.slots || []).find(p => p.build_id.toLowerCase() === reqId);
+      if (parentSlot && parentSlot.unit_id) {
+        const pu = findUnit(parentSlot.unit_id);
+        if (pu) return { isSmall: Boolean(pu.is_small), locked: true };
+      }
+    }
+    if (sl.unit_id) {
+      const cu = findUnit(sl.unit_id);
+      if (cu) return { isSmall: Boolean(cu.is_small), locked: false };
+    }
+    return { isSmall: true, locked: false };
+  }
+
+  function toggleSlotUnitSize() {
+    if (setupSizeLocked) return;
+    setupSlotIsSmall = !setupSlotIsSmall;
+    renderSlotUnitGrid();
+  }
+
+  function openSlotSetupModal(idx) {
+    const branch = ((DATA._build_trees || {})[currentRace] || {})[activeGameBranch];
+    if (!branch || !branch.slots[idx]) return;
+    setupSlotIdx = idx;
+    const sl = branch.slots[idx];
+    const allBldIcons = getAvailableBldIconKeys();
+    const cleanDonor = String(sl.donor_icon || '').split('$')[0].toUpperCase();
+    const cleanBid = String(sl.build_id || '').split('$')[0].toUpperCase();
+    setupSelectedIcon = cleanDonor || (/^G000BB\d{4}$/.test(cleanBid) ? cleanBid : (allBldIcons[0] || 'G000BB0001'));
+    setupSelectedUnit = (sl.unit_id || '').toUpperCase();
+    setupUnitAllRaces = false;
+    const sizeInfo = resolveSlotExpectedSize(branch, sl);
+    setupSlotIsSmall = sizeInfo.isSmall;
+    setupSizeLocked = sizeInfo.locked;
+    document.getElementById('slot-setup-title').innerText = `Настройка ячейки: ${sl.title || sl.build_id}`;
+    document.getElementById('slot-setup-name').value = sl.title || '';
+    document.getElementById('slot-setup-lvl').value = sl.level || 1;
+    document.getElementById('slot-setup-gold').value = sl.gold !== undefined ? sl.gold : 200;
+    document.getElementById('slot-setup-desc').value = sl.desc || '';
+    document.getElementById('btn-slot-unit-scope').innerText = 'Только раса';
+    document.getElementById('slot-unit-search').value = '';
+    renderSlotIconGrid(); renderSlotUnitGrid();
+    document.getElementById('slot-setup-modal').style.display = 'flex';
+  }
+
+  function getAvailableBldIconKeys() {
+    const keys = new Set();
+    (DATA._all_bld_icons || []).forEach(k => {
+      const clean = String(k).split('$')[0].toUpperCase();
+      if (/^G000BB\d{4}$/.test(clean)) keys.add(clean);
+    });
+    ['HUMAN', 'DWARF', 'HERETIC', 'UNDEAD', 'ELF'].forEach(r => {
+      ((DATA[r] || {}).buildings || []).forEach(b => {
+        const clean = String(b.bid || '').split('$')[0].toUpperCase();
+        if (/^G000BB\d{4}$/.test(clean)) keys.add(clean);
+      });
+    });
+    return [...keys].sort();
+  }
+
+  function closeSlotSetupModal() { document.getElementById('slot-setup-modal').style.display = 'none'; setupSlotIdx = -1; }
+
+  function renderSlotIconGrid() {
+    const allIcons = getAvailableBldIconKeys();
+    document.getElementById('slot-icon-grid').innerHTML = allIcons.map(icKey => {
+      const sel = (icKey === setupSelectedIcon);
+      return `<div onclick="setupSelectedIcon='${icKey}'; renderSlotIconGrid();" title="${icKey}" style="border:2px solid ${sel ? '#f1c40f' : '#2b2b36'}; border-radius:4px; overflow:hidden; cursor:pointer; background:#000; height:58px; display:flex; align-items:center; justify-content:center; padding:2px; box-sizing:border-box;"><img src="/api/bld_icon/${icKey}" style="max-width:100%; max-height:100%; object-fit:contain; display:block;"></div>`;
+    }).join('');
+  }
+
+  function toggleSlotUnitScope() {
+    setupUnitAllRaces = !setupUnitAllRaces;
+    document.getElementById('btn-slot-unit-scope').innerText = setupUnitAllRaces ? 'Все расы' : 'Только раса';
+    renderSlotUnitGrid();
+  }
+
+  function getBusyBuildingUnitIds(excludeSlotIdx = -1) {
+    const busy = new Set();
+    Object.values(DATA).forEach(rObj => {
+      if (!rObj || !Array.isArray(rObj.buildings)) return;
+      rObj.buildings.forEach(bld => {
+        const listEv = (Array.isArray(bld.evos) && bld.evos.length > 0) ? bld.evos : (bld.evo ? [bld.evo] : []);
+        listEv.forEach(ev => {
+          if (ev && ev.to_uid) busy.add(ev.to_uid.toUpperCase());
+          if (ev && ev.prev_uid) busy.add(ev.prev_uid.toUpperCase());
+        });
+        (bld.recruits || []).forEach(rc => {
+          if (rc && rc.uid) busy.add(rc.uid.toUpperCase());
+        });
+      });
+    });
+    const branch = ((DATA._build_trees || {})[currentRace] || {})[activeGameBranch];
+    (branch?.slots || []).forEach((sl, idx) => {
+      if (idx !== excludeSlotIdx && sl.unit_id) {
+        busy.add(sl.unit_id.toUpperCase());
+      }
+    });
+    const curSlot = (branch?.slots || [])[excludeSlotIdx];
+    if (curSlot && curSlot.unit_id) {
+      busy.delete(curSlot.unit_id.toUpperCase());
+    }
+    return busy;
+  }
+
+  function renderSlotUnitGrid() {
+    const q = document.getElementById('slot-unit-search').value.trim().toLowerCase();
+    const byRace = DATA._soldiers || {};
+    const raceId = CAP_TO_RACE_ID[currentRace] || 'G000RR0000';
+    const sizeBtn = document.getElementById('btn-slot-unit-size');
+    if (sizeBtn) {
+      sizeBtn.innerText = (setupSlotIsSmall ? 'Размер: 1 кл.' : 'Размер: 2 кл.') + (setupSizeLocked ? ' 🔒' : '');
+      sizeBtn.style.opacity = setupSizeLocked ? '0.65' : '1';
+      sizeBtn.title = setupSizeLocked ? 'Размер зафиксирован по родительской постройке ветки' : 'Переключить размер юнитов (1 или 2 клетки)';
+    }
+    const busyUnits = getBusyBuildingUnitIds(setupSlotIdx);
+    let pool = (setupUnitAllRaces ? Object.values(byRace).flat() : (byRace[raceId] || []))
+      .filter(s => Boolean(s.is_small) === Boolean(setupSlotIsSmall) && !busyUnits.has((s.uid || '').toUpperCase()));
+    const selObj = Object.values(byRace).flat().find(u => u.uid.toUpperCase() === setupSelectedUnit);
+    document.getElementById('slot-unit-selected').innerHTML = selObj
+      ? `Выбран: <b>${selObj.name}</b> (Ур. ${selObj.level} • ${selObj.uid}) <span onclick="setupSelectedUnit=''; renderSlotUnitGrid();" style="color:#ff7675; cursor:pointer; margin-left:6px;">[сбросить]</span>`
+      : `Юнит не выбран (постройка без найма/апгрейда)`;
+    if (q) pool = pool.filter(s => s.name.toLowerCase().includes(q) || s.uid.toLowerCase().includes(q));
+    document.getElementById('slot-unit-grid').innerHTML = pool.map(s => {
+      const isSel = (s.uid.toUpperCase() === setupSelectedUnit);
+      return `<div onclick="setupSelectedUnit='${s.uid.toUpperCase()}'; renderSlotUnitGrid();" style="background:${isSel ? 'rgba(46,204,113,0.16)' : '#1a1a24'}; border:1px solid ${isSel ? '#2ecc71' : '#333'}; border-radius:5px; padding:4px; display:flex; flex-direction:column; align-items:center; cursor:pointer; text-align:center;"><img src="${s.face}" style="width:42px; height:50px; object-fit:cover; border-radius:3px; background:#000;"><div style="font-size:0.7em; color:#eee; margin-top:3px; line-height:1.1;">${s.name}</div><div style="font-size:0.64em; color:#888;">Ур.${s.level}</div></div>`;
+    }).join('');
+  }
+  async function applySlotSetup() {
+    const branch = ((DATA._build_trees || {})[currentRace] || {})[activeGameBranch];
+    if (!branch || setupSlotIdx < 0 || !branch.slots[setupSlotIdx]) return;
+    const sl = branch.slots[setupSlotIdx];
+    const newLvl = Math.max(1, Math.min(5, Number(document.getElementById('slot-setup-lvl').value) || 1));
+    const hasChildren = (branch.slots || []).some(other => (other.req || '').toLowerCase() === sl.build_id.toLowerCase());
+    if (newLvl >= 5 && hasChildren) {
+      await uiAlert("Ограничение игры: максимальный уровень здания — T5! У этой постройки уже есть дочерние ветки, поэтому ей нельзя назначить уровень 5.");
+      return;
+    }
+    sl.title = document.getElementById('slot-setup-name').value.trim() || sl.title || 'Постройка';
+    sl.level = newLvl;
+    sl.gold = Math.max(0, Math.min(9999, Number(document.getElementById('slot-setup-gold').value) || 0));
+    sl.desc = document.getElementById('slot-setup-desc').value.trim();
+    sl.unit_id = setupSelectedUnit;
+    if (setupSelectedIcon) { sl.donor_icon = setupSelectedIcon; sl.icon = `/api/bld_icon/${setupSelectedIcon}`; }
+    closeSlotSetupModal();
+    renderGameBuildTree();
+  }
+
+  function deleteEditedSlot() {
+    const branch = ((DATA._build_trees || {})[currentRace] || {})[activeGameBranch];
+    if (!branch || setupSlotIdx < 0 || !branch.slots[setupSlotIdx]) return;
+    const removed = branch.slots[setupSlotIdx];
+    const remId = removed.build_id.toLowerCase(), remParent = removed.req || '';
+    if (!remId.startsWith('new_')) deletedBidsCache.push(remId);
+    branch.slots.forEach(s => { if ((s.req || '').toLowerCase() === remId) s.req = remParent; });
+    branch.slots.splice(setupSlotIdx, 1);
+    const bldById = Object.fromEntries(((DATA[currentRace] || {}).buildings || []).map(b => [b.bid.toLowerCase(), b]));
+    editBranchesCache = computeAutoBranches(branch.slots || [], bldById);
+    closeSlotSetupModal();
+    renderGameBuildTree();
+  }
+
+  async function saveEditedBuildTree() {
+    const branch = ((DATA._build_trees || {})[currentRace] || {})[activeGameBranch];
+    if (!branch) return;
+    showBusyOverlay("Синхронизация Gbuild, Gunits, IconBld и Interf.ff...");
+    try {
+      const resp = await fetch('/api/save_build_tree', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ race: currentRace, branch: activeGameBranch, slots: branch.slots || [], branches: editBranchesCache, deleted_bids: deletedBidsCache })
+      });
+      const res = await resp.json();
+      if (!res.ok) { await uiAlert("Ошибка: " + res.message); return; }
+      treeEditMode = false; deletedBidsCache = [];
+      if (window.parent !== window) window.parent.postMessage('refreshCatalog', '*');
+      window.location.href = `Disciples2_Capitals.html?race=${currentRace}&t=${Date.now()}#${currentRace}`;
+    } catch (e) { await uiAlert("Ошибка сохранения ветки: " + e); }
+    finally { hideBusyOverlay(); }
+  }
+  function renderGameBuildTree() {
+    const cont = document.getElementById('game-tree-container');
+    if (!cont) return;
+    const raceData = DATA[currentRace] || { buildings: [] };
+    const raceTrees = (DATA._build_trees || {})[currentRace] || {};
+    const assets = DATA._build_tree_assets || { frames: {}, bgs: {}, branch_v: '' };
+    const branch = raceTrees[activeGameBranch];
+    const bldById = Object.fromEntries((raceData.buildings || []).map(b => [b.bid.toLowerCase(), b]));
+
+    const tabsHtml = `<div style="display:flex; gap:5px; width:100%; justify-content:center; flex-wrap:wrap; align-items:center;">` +
+      GAME_BRANCH_TABS.map(t => `<button class="${t.key === activeGameBranch ? 'active' : ''}" style="padding:5px 9px; font-size:0.78em;" onclick="if(treeEditMode) discardUnsavedTreeEdits(); activeGameBranch='${t.key}'; treeEditMode=false; renderGameBuildTree();">${t.label}</button>`).join('') +
+      `<button class="${treeEditMode ? 'active' : ''}" style="padding:5px 9px; font-size:0.78em; border-color:#3498db; color:#3498db;" onclick="toggleTreeEditMode()">🛠️ Конструктор</button></div>`;
+    if (!branch) { cont.innerHTML = tabsHtml + `<div style="color:#777; padding:25px;">Схема ветки не найдена</div>`; return; }
+
+    const editBarHtml = treeEditMode ? `<div style="display:flex; gap:6px; align-items:center; justify-content:space-between; width:100%; background:#191923; border:1px solid #3498db; border-radius:6px; padding:6px 10px; box-sizing:border-box; flex-wrap:wrap;"><button onclick="addNewTreeSlot()" style="padding:4px 9px; font-size:0.78em; border-color:#f1c40f; color:#f1c40f;">➕ Добавить рамку</button><span style="font-size:0.72em; color:#8ecae6;">Тяните из точки • для связи • Клик по рамке — настройка</span><button onclick="saveEditedBuildTree()" style="padding:4px 10px; font-size:0.78em; border-color:#2ecc71; color:#2ecc71;">💾 Сохранить в игру</button></div>` : '';
+    const w = branch.width || 419, h = branch.height || 600;
+    const treeIds = new Set();
+    Object.values(raceTrees).forEach(br => (br.slots || []).forEach(s => treeIds.add(s.build_id.toLowerCase())));
+    const frameUrl = assets.frames[currentRace] || '', branchUrl = assets.branch_v || '';
+    const boardBg = treeEditMode && assets.bgs[currentRace] ? assets.bgs[currentRace] : (branch.bg_b64 || '');
+
+    function buildBranchesInnerHtml(tempWire = null) {
+      if (!treeEditMode) return '';
+      if (branchUrl && !mirroredBranchTileUrl) ensureMirroredBranchUrl(branchUrl, () => { if (treeEditMode) renderGameBuildTree(); });
+      const tileBg = mirroredBranchTileUrl || branchUrl;
+      if (!tileBg) return '';
+      return (tempWire ? [...editBranchesCache, tempWire] : editBranchesCache).map(br => {
+        const dx = br.x2 - br.x1, dy = br.y2 - br.y1, len = Math.max(4, Math.hypot(dx, dy));
+        const angDeg = Math.atan2(dy, dx) * (180 / Math.PI) - 90;
+        const midX = Math.round((br.x1 + br.x2) / 2), midY = Math.round((br.y1 + br.y2) / 2);
+        const delBadge = br.to ? `<div onclick="event.stopPropagation(); detachConnector('${br.to}')" title="Разорвать связь" style="position:absolute; left:${midX - 8}px; top:${midY - 8}px; width:16px; height:16px; border-radius:50%; background:#1b1b24; border:1px solid #e74c3c; color:#ff7675; font-size:11px; line-height:14px; text-align:center; cursor:pointer; pointer-events:auto; z-index:25;">×</div>` : '';
+        return `<div style="position:absolute; left:${br.x1 - 14.5}px; top:${br.y1}px; width:29px; height:${len}px; background:url('${tileBg}') top center / 29px 120px repeat-y; transform-origin:50% 0%; transform:rotate(${angDeg}deg); pointer-events:none; opacity:${br.isTemp ? 0.8 : 1};"></div>${delBadge}`;
+      }).join('');
+    }
+
+    let layersHtml = treeEditMode ? `<div id="edit-branches-layer" style="position:absolute; inset:0; pointer-events:none;">${buildBranchesInnerHtml()}</div>` : '';
+    (branch.slots || []).forEach((sl, idx) => {
+      const bidUp = sl.build_id.toUpperCase(), meta = bldById[sl.build_id.toLowerCase()] || {};
+      const titleTxt = sl.title !== undefined ? sl.title : (meta.title || bidUp);
+      const iconSrc = sl.icon !== undefined ? sl.icon : (meta.icon || '');
+      const isBuilt = treeEditMode || builtSet.has(bidUp);
+      const isConflict = !isBuilt && (meta.conflicts || []).some(c => builtSet.has(c));
+      const bCol = treeEditMode ? (iconSrc ? '#3498db' : '#f1c40f') : (isBuilt ? '#f1c40f' : (isConflict ? '#6e2c2c' : 'rgba(255,255,255,0.2)'));
+      if (treeEditMode && frameUrl) layersHtml += `<img data-frame-idx="${idx}" src="${frameUrl}" style="position:absolute; left:${sl.x - 24}px; top:${sl.y - 22}px; width:126px; height:127px; pointer-events:none;">`;
+      const inner = iconSrc ? `<img src="${iconSrc}" style="width:100%; height:100%; object-fit:cover; display:block; pointer-events:none;">` : `<div style="width:100%; height:100%; display:flex; align-items:center; justify-content:center; background:rgba(241,196,15,0.12); color:#f1c40f; font-size:34px; font-weight:bold; pointer-events:none;">+</div>`;
+      layersHtml += `<div class="game-tree-slot" data-idx="${idx}" data-bid="${bidUp}" title="${titleTxt.replace(/"/g, '&quot;')}" style="position:absolute; left:${sl.x}px; top:${sl.y}px; width:${sl.w}px; height:${sl.h}px; border:2px solid ${bCol}; border-radius:4px; box-sizing:border-box; cursor:${treeEditMode ? 'grab' : 'pointer'}; overflow:hidden; filter:${isBuilt ? 'none' : 'grayscale(100%) brightness(0.45)'}; z-index:10;">${inner}</div>`;
+      if (treeEditMode && Number(sl.level || meta.level || 1) < 5) {
+        const anch = getSlotAnchors(sl);
+        ['T', 'R', 'B', 'L'].forEach(pk => {
+          layersHtml += `<div class="tree-anchor-dot" data-slot-idx="${idx}" data-port="${pk}" title="Вытянуть соединитель" style="position:absolute; left:${anch[pk].x - 5}px; top:${anch[pk].y - 5}px; width:10px; height:10px; border-radius:50%; background:#00f0ff; border:1.5px solid #000; box-shadow:0 0 6px #00f0ff; cursor:crosshair; z-index:30;"></div>`;
+        });
+      }
+      if (sl.tx !== undefined) layersHtml += `<div data-txt-idx="${idx}" style="position:absolute; left:${sl.tx}px; top:${sl.ty}px; width:${sl.tw}px; height:${sl.th}px; font-size:10px; line-height:1.1; text-align:center; color:${isBuilt ? '#f1c40f' : '#aaa'}; font-weight:${isBuilt ? 'bold' : 'normal'}; text-shadow:0 1px 2px #000; overflow:hidden; pointer-events:none; z-index:12;">${titleTxt}</div>`;
+    });
+
+    const customBlds = (raceData.buildings || []).filter(b => !treeIds.has(b.bid.toLowerCase()));
+    const customHtml = customBlds.length > 0 ? `<div style="width:100%; margin-top:6px; border-top:1px solid #252530; padding-top:8px;"><div class="branch-title">Дополнительные постройки мода</div><div class="nodes-list" id="game-tree-custom-list"></div></div>` : '';
+    cont.innerHTML = tabsHtml + editBarHtml + `<div id="game-tree-board" style="position:relative; width:${w}px; height:${h}px; border:1px solid #3a3a46; border-radius:6px; background:#0d0d12 url('${boardBg}') center/100% 100% no-repeat; overflow:hidden; user-select:none;">${layersHtml}<div id="edit-guides-layer" style="position:absolute; inset:0; pointer-events:none; z-index:50;"></div></div>` + customHtml;
+
+    bindTreeBoardEvents(cont, branch, bldById, w, h, buildBranchesInnerHtml, customBlds);
+  }
+  function bindTreeBoardEvents(cont, branch, bldById, w, h, buildBranchesInnerHtml, customBlds) {
+    const boardEl = document.getElementById('game-tree-board');
+    if (treeEditMode && boardEl) {
+      cont.querySelectorAll('.tree-anchor-dot').forEach(dot => {
+        dot.onmousedown = (e) => {
+          if (e.button !== 0) return;
+          e.stopPropagation(); e.preventDefault();
+          const srcIdx = Number(dot.dataset.slotIdx), srcSlot = branch.slots[srcIdx];
+          const startPt = getSlotAnchors(srcSlot)[dot.dataset.port];
+          const branchesLayer = document.getElementById('edit-branches-layer');
+          const onWireMove = (ev) => {
+            const rect = boardEl.getBoundingClientRect();
+            const mx = Math.max(0, Math.min(w, ev.clientX - rect.left)), my = Math.max(0, Math.min(h, ev.clientY - rect.top));
+            if (branchesLayer) branchesLayer.innerHTML = buildBranchesInnerHtml({ x1: startPt.x, y1: startPt.y, x2: mx, y2: my, isTemp: true });
+          };
+          const onWireUp = async (ev) => {
+            window.removeEventListener('mousemove', onWireMove); window.removeEventListener('mouseup', onWireUp);
+            const rect = boardEl.getBoundingClientRect(), mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
+            const hitIdx = (branch.slots || []).findIndex((c, i) => i !== srcIdx && mx >= c.x - 24 && mx <= c.x + c.w + 24 && my >= c.y - 22 && my <= c.y + c.h + 22);
+            if (hitIdx !== -1 && (srcSlot.req || '').toLowerCase() !== branch.slots[hitIdx].build_id.toLowerCase()) {
+              if (Number(srcSlot.level || 1) >= 5) {
+                editBranchesCache = computeAutoBranches(branch.slots || [], bldById);
+                renderGameBuildTree();
+                await uiAlert("Ограничение игры: максимальный уровень здания — T5! Нельзя вести ветку дальше от здания 5-го уровня.");
+                return;
+              }
+              branch.slots[hitIdx].req = srcSlot.build_id;
+              if ((branch.slots[hitIdx].level || 1) <= (srcSlot.level || 1)) branch.slots[hitIdx].level = Math.min(5, (srcSlot.level || 1) + 1);
+            }
+            editBranchesCache = computeAutoBranches(branch.slots || [], bldById);
+            renderGameBuildTree();
+          };
+          window.addEventListener('mousemove', onWireMove); window.addEventListener('mouseup', onWireUp);
+        };
+      });
+    }
+
+    cont.querySelectorAll('.game-tree-slot').forEach(el => {
+      const bidUp = el.dataset.bid, idx = Number(el.dataset.idx), sl = branch.slots[idx], meta = bldById[bidUp.toLowerCase()];
+      if (!treeEditMode) {
+        el.onclick = () => toggleBuilding(bidUp);
+        if (meta) el.oncontextmenu = (e) => { e.preventDefault(); showInfo(meta); };
+        return;
+      }
+      el.onmousedown = (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        const startX = e.clientX, startY = e.clientY, origX = sl.x, origY = sl.y;
+        const origTx = sl.tx ?? (origX - 13), origTy = sl.ty ?? (origY + 80);
+        let moved = false;
+        const frameEl = cont.querySelector(`[data-frame-idx="${idx}"]`), txtEl = cont.querySelector(`[data-txt-idx="${idx}"]`);
+        const branchesLayer = document.getElementById('edit-branches-layer'), guidesLayer = document.getElementById('edit-guides-layer');
+        const portEls = ['T', 'R', 'B', 'L'].map(pk => ({ pk, el: cont.querySelector(`.tree-anchor-dot[data-slot-idx="${idx}"][data-port="${pk}"]`) }));
+        const vTargets = [{ guide: Math.round(w / 2), candX: Math.round(w / 2 - sl.w / 2), isCenter: true }];
+        const hTargets = [{ guide: Math.round(h / 2), candY: Math.round(h / 2 - sl.h / 2), isCenter: true }];
+        (branch.slots || []).forEach((o, oIdx) => {
+          if (oIdx === idx) return;
+          vTargets.push({ guide: o.x + Math.round(o.w / 2), candX: o.x + Math.round((o.w - sl.w) / 2), isCenter: true }, { guide: o.x, candX: o.x, isCenter: false }, { guide: o.x + o.w, candX: o.x + o.w - sl.w, isCenter: false });
+          hTargets.push({ guide: o.y + Math.round(o.h / 2), candY: o.y + Math.round((o.h - sl.h) / 2), isCenter: true }, { guide: o.y, candY: o.y, isCenter: false }, { guide: o.y + o.h, candY: o.y + o.h - sl.h, isCenter: false });
+        });
+        const onMove = (ev) => {
+          if (Math.hypot(ev.clientX - startX, ev.clientY - startY) > 3) moved = true;
+          let rawX = Math.max(24, Math.min(w - sl.w - 25, Math.round(origX + (ev.clientX - startX))));
+          let rawY = Math.max(20, Math.min(h - sl.h - 33, Math.round(origY + (ev.clientY - startY))));
+          let activeV = null, activeH = null;
+          if (!ev.altKey) {
+            let bestDx = 7, bestDy = 7;
+            for (const vt of vTargets) { const d = Math.abs(rawX - vt.candX); if (d < bestDx && vt.candX >= 24 && vt.candX <= w - sl.w - 25) { bestDx = d; activeV = vt; } }
+            if (activeV) rawX = activeV.candX;
+            for (const ht of hTargets) { const d = Math.abs(rawY - ht.candY); if (d < bestDy && ht.candY >= 20 && ht.candY <= h - sl.h - 33) { bestDy = d; activeH = ht; } }
+            if (activeH) rawY = activeH.candY;
+          }
+          sl.x = rawX; sl.y = rawY; sl.tx = origTx + (sl.x - origX); sl.ty = origTy + (sl.y - origY);
+          el.style.left = sl.x + 'px'; el.style.top = sl.y + 'px';
+          if (frameEl) { frameEl.style.left = (sl.x - 24) + 'px'; frameEl.style.top = (sl.y - 22) + 'px'; }
+          if (txtEl) { txtEl.style.left = sl.tx + 'px'; txtEl.style.top = sl.ty + 'px'; }
+          const anch = getSlotAnchors(sl);
+          portEls.forEach(pObj => { if (pObj.el && anch[pObj.pk]) { pObj.el.style.left = (anch[pObj.pk].x - 5) + 'px'; pObj.el.style.top = (anch[pObj.pk].y - 5) + 'px'; } });
+          editBranchesCache = computeAutoBranches(branch.slots || [], bldById);
+          if (branchesLayer) branchesLayer.innerHTML = buildBranchesInnerHtml();
+          if (guidesLayer) guidesLayer.innerHTML = (activeV ? `<div style="position:absolute; left:${activeV.guide}px; top:0; width:1px; height:100%; border-left:1px dashed ${activeV.isCenter ? '#ff2a85' : '#00f0ff'};"></div>` : '') + (activeH ? `<div style="position:absolute; left:0; top:${activeH.guide}px; width:100%; height:1px; border-top:1px dashed ${activeH.isCenter ? '#ff2a85' : '#00f0ff'};"></div>` : '');
+        };
+        const onUp = () => {
+          window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp);
+          if (guidesLayer) guidesLayer.innerHTML = '';
+          if (!moved) { openSlotSetupModal(idx); return; }
+          editBranchesCache = computeAutoBranches(branch.slots || [], bldById);
+          renderGameBuildTree();
+        };
+        window.addEventListener('mousemove', onMove); window.addEventListener('mouseup', onUp);
+      };
+    });
+
+    const custList = document.getElementById('game-tree-custom-list');
+    if (custList) customBlds.forEach(b => {
+      const node = document.createElement('div');
+      node.className = 'bld-node' + (builtSet.has(b.bid) ? ' built' : '');
+      node.dataset.bid = b.bid;
+      node.innerHTML = `<span class="lv-badge">${b.level}</span>${b.icon ? `<img src="${b.icon}">` : ''}<div class="node-name">${b.title}</div>`;
+      node.onclick = () => toggleBuilding(b.bid);
+      node.oncontextmenu = (e) => { e.preventDefault(); showInfo(b); };
+      custList.appendChild(node);
+    });
+  }
+
   function showRace(race, btn) {
+    if (typeof treeEditMode !== 'undefined' && treeEditMode) { discardUnsavedTreeEdits(); treeEditMode = false; }
     currentRace = race;
     if (btn) {
       document.querySelectorAll('.top-bar button').forEach(b => b.classList.remove('active'));
@@ -708,7 +1217,19 @@
     });
 
     const tree = document.getElementById('tree-panel');
-    tree.innerHTML = '';
+    tree.innerHTML = `
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; gap:8px; flex-wrap:wrap;">
+        <span style="color:#aaa; font-size:0.8em; text-transform:uppercase; letter-spacing:0.8px; font-weight:bold;">Дерево строительства</span>
+        <div style="display:flex; gap:6px;">
+          <button id="btn-view-game-tree" onclick="setTreePanelMode('tree')" style="padding:4px 10px; font-size:0.78em;">🌳 Ветка (как в игре)</button>
+          <button id="btn-view-grid-tree" onclick="setTreePanelMode('grid')" style="padding:4px 10px; font-size:0.78em;">📋 Список</button>
+        </div>
+      </div>
+      <div id="game-tree-container" style="display:none; flex-direction:column; gap:8px; align-items:center;"></div>
+      <div id="grid-tree-container"></div>
+    `;
+
+    const gridCont = document.getElementById('grid-tree-container');
     const groups = {};
     raceData.buildings.forEach(b => {
       const gk = getBranchKey(b);
@@ -743,9 +1264,10 @@
       });
 
       row.appendChild(listDiv);
-      tree.appendChild(row);
+      gridCont.appendChild(row);
     });
     renderRaceLeadersBar(raceData);
+    setTreePanelMode(treePanelMode);
     syncVisuals();
   }
 
@@ -988,5 +1510,54 @@ document.addEventListener('contextmenu', (e) => {
       <div class="lvl-warn-btns" id="custom-dialog-btns" style="flex-direction: row;"></div>
     </div>
   </div>
+
+  <div class="picker-overlay" id="slot-setup-modal" onclick="if(event.target===this) closeSlotSetupModal()">
+    <div class="picker-card" style="width: 740px; max-height: 88vh;">
+      <div class="picker-header">
+        <h3 id="slot-setup-title">Настройка ячейки постройки</h3>
+        <button class="info-close-btn" style="position:static;" onclick="closeSlotSetupModal()">✕</button>
+      </div>
+      <div style="display:grid; grid-template-columns: 1fr 1fr; gap:12px; overflow-y:auto; padding-right:4px;">
+        <div style="display:flex; flex-direction:column; gap:8px;">
+          <label style="font-size:0.78em; color:#aaa;">1. Выберите иконку здания (IconBld.ff):</label>
+          <div id="slot-icon-grid" style="display:grid; grid-template-columns:repeat(5, 1fr); gap:6px; max-height:210px; overflow-y:auto; background:#0d0d12; border:1px solid #2e2e3a; border-radius:6px; padding:6px;"></div>
+          <label style="font-size:0.78em; color:#aaa;">Название постройки:</label>
+          <input type="text" id="slot-setup-name" class="edit-input" style="text-align:left;" placeholder="Например: Орден Паладинов">
+          <div style="display:flex; gap:8px;">
+            <div style="flex:1;">
+              <label style="font-size:0.75em; color:#aaa;">Уровень (1..5):</label>
+              <input type="number" id="slot-setup-lvl" min="1" max="5" value="1" class="edit-input" style="text-align:left;">
+            </div>
+            <div style="flex:1;">
+              <label style="font-size:0.75em; color:#aaa;">Цена (золото):</label>
+              <input type="number" id="slot-setup-gold" min="0" max="9999" step="50" value="200" class="edit-input" style="text-align:left;">
+            </div>
+          </div>
+          <label style="font-size:0.78em; color:#aaa;">Описание постройки:</label>
+          <textarea id="slot-setup-desc" class="edit-textarea" style="min-height:60px;" placeholder="Описание здания..."></textarea>
+        </div>
+        <div style="display:flex; flex-direction:column; gap:8px; min-height:0;">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex:none; gap:6px;">
+            <label style="font-size:0.78em; color:#aaa;">2. Юнит постройки:</label>
+            <div style="display:flex; gap:5px;">
+              <button id="btn-slot-unit-size" style="padding:3px 8px; font-size:0.72em; border-color:#f1c40f; color:#f1c40f;" onclick="toggleSlotUnitSize()">Размер: 1 кл.</button>
+              <button id="btn-slot-unit-scope" style="padding:3px 8px; font-size:0.72em;" onclick="toggleSlotUnitScope()">Только раса</button>
+            </div>
+          </div>
+          <input type="text" id="slot-unit-search" class="picker-search" style="flex:none; height:34px; box-sizing:border-box;" placeholder="🔍 Поиск юнита..." oninput="renderSlotUnitGrid()">
+          <div id="slot-unit-selected" style="flex:none; font-size:0.8em; color:#2ecc71; background:#101814; border:1px solid #264d36; border-radius:5px; padding:5px 8px;">Юнит не выбран</div>
+          <div id="slot-unit-grid" style="flex:1; display:grid; grid-template-columns:repeat(3, 1fr); align-content:start; gap:6px; min-height:240px; max-height:330px; overflow-y:auto; background:#0d0d12; border:1px solid #2e2e3a; border-radius:6px; padding:6px;"></div>
+        </div>
+      </div>
+      <div style="display:flex; justify-content:space-between; align-items:center; border-top:1px solid #2a2a36; padding-top:10px; gap:8px;">
+        <button onclick="deleteEditedSlot()" style="border-color:#e74c3c; color:#ff7675;">🗑️ Удалить рамку</button>
+        <div style="display:flex; gap:8px;">
+          <button onclick="closeSlotSetupModal()">Отмена</button>
+          <button onclick="applySlotSetup()" style="border-color:#2ecc71; color:#2ecc71; background:rgba(46,204,113,0.12);">✔ Применить к ячейке</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
 </body>
 </html>

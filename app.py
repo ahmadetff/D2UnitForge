@@ -31,6 +31,7 @@ import batch_detach
 import mqrc_rebuilder
 import lua_mod_parser
 import diagnostics
+import plugin_loader
 
 diagnostics.install_global_hooks(root_cfg.BASE_DIR)
 
@@ -712,14 +713,24 @@ class UnitForgeHandler(BaseHTTPRequestHandler):
     def _dispatch_get(self):
         path = urlparse(self.path).path
 
+        if path == "/api/plugins":
+            payload = json.dumps({"ok": True, "plugins": plugin_loader.PLUGIN_CTX.all_plugins}, ensure_ascii=False).encode("utf-8")
+            self._send_bytes(payload, "application/json; charset=utf-8")
+            return
+
+        if path in plugin_loader.PLUGIN_CTX.get_routes:
+            return plugin_loader.PLUGIN_CTX.get_routes[path](self)
+
         if path == "/" or path == "/index.html":
-            with open(self._resolve_web_asset("template.html"), "rb") as f:
-                self._send_bytes(f.read(), "text/html; charset=utf-8")
+            with open(self._resolve_web_asset("template.html"), "r", encoding="utf-8") as f:
+                html_out = plugin_loader.apply_plugin_ui(f.read())
+            self._send_bytes(html_out.encode("utf-8"), "text/html; charset=utf-8")
             return
 
         if path == "/Disciples2_Capitals.html":
-            with open(self._resolve_web_asset("capital_template.html"), "rb") as f:
-                self._send_bytes(f.read(), "text/html; charset=utf-8")
+            with open(self._resolve_web_asset("capital_template.html"), "r", encoding="utf-8") as f:
+                html_out = plugin_loader.apply_plugin_ui(f.read())
+            self._send_bytes(html_out.encode("utf-8"), "text/html; charset=utf-8")
             return
 
         if path in ("/portrait_studio.js", "/battle_studio.js", "/themes.js"):
@@ -1014,6 +1025,18 @@ class UnitForgeHandler(BaseHTTPRequestHandler):
         global RES
         path = urlparse(self.path).path
 
+        if path == "/api/plugins/toggle":
+            payload = plugin_loader.PLUGIN_CTX.read_json(self)
+            items = plugin_loader.toggle_plugin_state(str(payload.get("file", "")), bool(payload.get("enabled", True)))
+            return plugin_loader.PLUGIN_CTX.send_json(self, {"ok": True, "plugins": items})
+
+        if path == "/api/plugins/reload":
+            plugin_loader.load_all_plugins()
+            return plugin_loader.PLUGIN_CTX.send_json(self, {"ok": True, "plugins": plugin_loader.PLUGIN_CTX.all_plugins})
+
+        if path in plugin_loader.PLUGIN_CTX.post_routes:
+            return plugin_loader.PLUGIN_CTX.post_routes[path](self)
+
         def _on_studio_media_changed():
             global RES
             image_cache.clear()
@@ -1089,6 +1112,33 @@ class UnitForgeHandler(BaseHTTPRequestHandler):
                 ok, msg = apply_building_text_change(bid, new_title, new_desc)
                 resp = json.dumps({"ok": ok, "message": msg}, ensure_ascii=False).encode("utf-8")
                 self._send_bytes(resp, "application/json; charset=utf-8", status=200 if ok else 400)
+            except Exception as exc:
+                self._handle_post_error(exc)
+            return
+
+        if path == "/api/save_build_tree":
+            try:
+                import importlib, build_tree_editor as bte
+                importlib.reload(bte)
+                content_len = int(self.headers.get("Content-Length", 0))
+                raw_body = self.rfile.read(content_len).decode("utf-8")
+                payload = json.loads(raw_body)
+                root_cfg.init_paths(os.path.dirname(DBF_DIR))
+                res = bte.save_build_tree_layout(
+                    race=payload.get("race", ""),
+                    branch_key=payload.get("branch", ""),
+                    slots=payload.get("slots", []),
+                    branches=payload.get("branches", []),
+                    deleted_bids=payload.get("deleted_bids", []),
+                )
+                if res.get("ok"):
+                    import parsers as parsers_mod
+                    parsers_mod.CAPITAL_MEDIA_CACHE["bld_path"] = ""
+                    build_units_metadata()
+                    build_capitals_html()
+                    plugin_loader.PLUGIN_CTX.emit("on_tree_saved", race=payload.get("race", ""), branch=payload.get("branch", ""))
+                resp = json.dumps(res, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(resp, "application/json; charset=utf-8", status=200 if res.get("ok") else 400)
             except Exception as exc:
                 self._handle_post_error(exc)
             return
@@ -2186,8 +2236,16 @@ def apply_race_guardian_change(race_id, old_uid, new_uid, auto_clone=True, custo
     snap = root_cfg.make_snapshot("Замена Стража столицы", f"{race_id} [GUARDIAN]: {old_uid} → {new_uid}")
 
     try:
+        race_subrace_map = {
+            "G000RR0000": 1,   # Люди
+            "G000RR0003": 2,   # Нежить
+            "G000RR0002": 3,   # Проклятые
+            "G000RR0001": 4,   # Кланы
+            "G000RR0005": 14,  # Эльфы
+        }
         old_guard_row = next((r for r in gunits_rows if clean_id(r.get("UNIT_ID")).upper() == old_uid), {})
-        guard_subrace = int(old_guard_row.get("SUBRACE") if old_guard_row.get("SUBRACE") is not None else 1)
+        fallback_subrace = race_subrace_map.get(race_id.upper(), 1)
+        guard_subrace = int(old_guard_row.get("SUBRACE") if old_guard_row.get("SUBRACE") not in (None, 0) else fallback_subrace)
         guard_neg = int(old_guard_row.get("NEGOTIATE") if old_guard_row.get("NEGOTIATE") is not None else 70)
 
         donor_base = clean_id(src_row.get("BASE_UNIT")).lower()
@@ -3345,6 +3403,7 @@ def save_edited_unit(payload):
 
     build_units_metadata()
     set_progress(False)
+    plugin_loader.PLUGIN_CTX.emit("on_unit_saved", unit_id=final_uid.upper(), mode=mode, payload=payload)
     return True, f"Юнит успешно сохранён ({final_uid.upper()})! Бэкап: {snap['folder']}", final_uid.upper()
 
 
@@ -3597,6 +3656,7 @@ def delete_custom_unit(uid):
     RES.build_indexes()
     build_units_metadata()
     set_progress(False)
+    plugin_loader.PLUGIN_CTX.emit("on_unit_deleted", unit_id=uid.upper())
     return True, f"Юнит {uid} и его ресурсы удалены! Бэкап: {snap['folder']}"
 
 
@@ -4075,6 +4135,7 @@ if __name__ == "__main__":
     try:
         root_cfg.ensure_zero_backup(root_cfg.GAME_DIR)
         batch_detach.run_detach_all_base_units(root_cfg.GAME_DIR, dry_run=False)
+        plugin_loader.load_all_plugins()
         RES.build_indexes()
         build_units_metadata()
 
