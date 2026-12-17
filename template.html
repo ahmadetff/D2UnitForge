@@ -2458,8 +2458,10 @@
             [1, "1 - Стрелки / Лучники"],
             [2, "2 - Маги"],
             [3, "3 - Поддержка / Целители"],
-            [4, "4 - Особые / Призыв"],
-            [5, "5 - Лидеры / Герои"]
+            [4, "4 - Особые"],
+            [5, "5 - Лидеры / Стражи"],
+            [6, "6 - Воры"],
+            [7, "7 - Призыв / Фантомы"]
         ];
         const SUBRACE_OPTIONS = [
             [1, "1 - Люди"], [2, "2 - Нежить"], [3, "3 - Проклятые"],
@@ -2590,9 +2592,12 @@
                         <h4>Тип, Раса, Экономика и CDA</h4>
                         <div class="adv-grid">
                             <div class="adv-row"><span style="color:#aaa;">Категория:</span>
-                                <select id="adv-ucat" class="u-edit-input" onchange="syncLeaderFieldsByCat()">
+                                <select id="adv-ucat" class="u-edit-input" onchange="syncLeaderFieldsByCat(true)">
                                     <option value="0" ${raw.UNIT_CAT === 0 ? 'selected' : ''}>0 - Обычный солдат</option>
+                                    <option value="1" ${raw.UNIT_CAT === 1 ? 'selected' : ''}>1 - Вор</option>
                                     <option value="2" ${raw.UNIT_CAT === 2 ? 'selected' : ''}>2 - Лидер/Герой</option>
+                                    <option value="4" ${raw.UNIT_CAT === 4 ? 'selected' : ''}>4 - Призванный юнит</option>
+                                    <option value="5" ${raw.UNIT_CAT === 5 ? 'selected' : ''}>5 - Фантом (иллюзия)</option>
                                     <option value="8" ${raw.UNIT_CAT === 8 ? 'selected' : ''}>8 - Страж столицы</option>
                                 </select>
                             </div>
@@ -2740,9 +2745,10 @@
             }
 
             const leaderDiv = document.getElementById('det-leader');
-            if (currentOpenedUnit.is_leader || isAdvancedEdit) {
+            const hasUnitMapStats = [1, 2, 4, 5].includes(Number(raw.UNIT_CAT ?? 0));
+            if (hasUnitMapStats || isAdvancedEdit) {
                 const lStats = currentOpenedUnit.leader_stats || {};
-                const lcatOpts = ["None", "1", "2", "3", "4"].map(v =>
+                const lcatOpts = ["None", "1", "2", "3", "4", "5"].map(v =>
                     `<option value="${v}" ${String(raw.LEADER_CAT ?? "None") === v ? 'selected' : ''}>${v}</option>`
                 ).join('');
                 leaderDiv.style.display = 'block';
@@ -2863,76 +2869,11 @@
             });
         }
 
-        function syncLeaderFieldsByCat() {
+        function syncLeaderFieldsByCat(userChangedCat = false) {
             const ucatEl = document.getElementById('adv-ucat');
             const leaderDiv = document.getElementById('det-leader');
             const isoEl = document.getElementById('adv-asset-iso');
             const branchEl = document.getElementById('adv-branch');
-            const soundEl = document.getElementById('adv-asset-sound');
-            
-            const isLeaderCat = ucatEl ? (parseInt(ucatEl.value) === 2) : Boolean(currentOpenedUnit?.is_leader);
-
-            if (soundEl) {
-                const pool = isLeaderCat
-                    ? allUnits.filter(u => u.is_leader)
-                    : allUnits;
-                const sortedPool = [...pool].sort((a, b) => (a.name || '').localeCompare(b.name || '', 'ru'));
-                let curSound = soundEl.value || draftAssets.sound || '';
-
-                if (isLeaderCat && !sortedPool.some(u => u.id === curSound)) {
-                    const fallbackLdr = sortedPool.find(u => u.id === 'G000UU0007') || sortedPool[0];
-                    curSound = fallbackLdr ? fallbackLdr.id : '';
-                    draftAssets.sound = curSound;
-                    onChangeAssetDonor('sound', curSound);
-                }
-
-                const emptyOpt = isLeaderCat ? '' : '<option value="">— Без озвучки / стандарт —</option>';
-                const orphanVoiceOpts = isLeaderCat ? '' : (orphanAssetsCache.voices || []).map(oid => {
-                    const sel = (curSound === oid) ? 'selected' : '';
-                    return `<option value="${oid}" ${sel}>✨ Свободный звук (${oid})</option>`;
-                }).join('');
-                soundEl.innerHTML = emptyOpt + sortedPool.map(u => {
-                    const sel = (curSound === u.id) ? 'selected' : '';
-                    return `<option value="${u.id}" ${sel}>${u.name} (${u.id})</option>`;
-                }).join('') + orphanVoiceOpts;
-
-                // Сбрасываем кэш поискового инпута над списком звуков, чтобы фильтр искал по обновлённому списку
-                if (soundEl.dataset.hasSearchBox === '1') {
-                    const prevSearch = soundEl.previousElementSibling;
-                    if (prevSearch && prevSearch.tagName === 'INPUT') prevSearch.remove();
-                    delete soundEl.dataset.hasSearchBox;
-                    attachSearchToSelects();
-                }
-            }
-
-            if (isoEl) {
-                isoEl.disabled = !isLeaderCat;
-                isoEl.style.opacity = isLeaderCat ? '1' : '0.45';
-                isoEl.title = isLeaderCat ? '' : 'Доступно только для категории «2 - Лидер/Герой»';
-                if (isLeaderCat && !currentOpenedUnit?.is_leader && isoEl.value) {
-                    draftAssets.iso = isoEl.value;
-                    dirtyAssets.iso = true;
-                }
-            }
-
-            if (branchEl) {
-                const opt5 = branchEl.querySelector('option[value="5"]');
-                if (isLeaderCat) {
-                    if (opt5) opt5.disabled = false;
-                    branchEl.value = '5';
-                    branchEl.disabled = true;
-                    branchEl.style.opacity = '0.55';
-                    branchEl.title = 'Для категории «2 - Лидер/Герой» всегда фиксируется значение 5';
-                } else {
-                    branchEl.disabled = false;
-                    branchEl.style.opacity = '1';
-                    branchEl.title = '';
-                    if (branchEl.value === '5') branchEl.value = '0';
-                    if (opt5) opt5.disabled = true;
-                }
-            }
-
-            if (!leaderDiv) return;
             const lcatEl = document.getElementById('adv-lcat');
             const leadEl = document.getElementById('edit-ldr-lead');
             const moveEl = document.getElementById('edit-ldr-move');
@@ -2940,30 +2881,57 @@
             const waterEl = document.getElementById('adv-water');
             const flyEl = document.getElementById('adv-fly');
 
-            const minLead = getCurrentEditingIsSmall() ? 1 : 2;
-            if (!isLeaderCat) {
-                if (lcatEl) { lcatEl.value = 'None'; lcatEl.disabled = true; }
-                if (leadEl) { leadEl.min = 0; leadEl.value = 0; leadEl.disabled = true; }
-                if (moveEl) { moveEl.value = 0; moveEl.disabled = true; }
-                if (scoutEl) { scoutEl.value = 0; scoutEl.disabled = true; }
-                if (waterEl) { waterEl.checked = false; waterEl.disabled = true; }
-                if (flyEl) { flyEl.checked = false; flyEl.disabled = true; }
-                leaderDiv.style.opacity = '0.45';
-            } else {
-                if (lcatEl) {
-                    lcatEl.disabled = false;
-                    if (!lcatEl.value || lcatEl.value === 'None' || lcatEl.value === '0') lcatEl.value = '1';
+            const curCat = ucatEl
+                ? parseInt(ucatEl.value, 10)
+                : Number(currentOpenedUnit?.raw_dbf?.UNIT_CAT ?? (currentOpenedUnit?.is_leader ? 2 : 0));
+            const isMapUnit = [1, 2, 4, 5].includes(curCat);
+
+            if (userChangedCat) {
+                if (curCat === 0) {
+                    if (branchEl) branchEl.value = '0';
+                    if (lcatEl) lcatEl.value = 'None';
+                    if (leadEl) leadEl.value = 0;
+                    if (moveEl) moveEl.value = 0;
+                    if (scoutEl) scoutEl.value = 0;
+                } else if (curCat === 1) {
+                    if (branchEl) branchEl.value = '6';
+                    if (lcatEl) lcatEl.value = '5';
+                    if (leadEl && Number(leadEl.value) < 1) leadEl.value = 1;
+                    if (moveEl && Number(moveEl.value) === 0) moveEl.value = 25;
+                    if (scoutEl && Number(scoutEl.value) === 0) scoutEl.value = 5;
+                } else if (curCat === 2) {
+                    if (branchEl) branchEl.value = '5';
+                    if (lcatEl && (!lcatEl.value || lcatEl.value === 'None' || lcatEl.value === '5')) lcatEl.value = '1';
+                    const minL = getCurrentEditingIsSmall() ? 1 : 2;
+                    if (leadEl && Number(leadEl.value) < minL) leadEl.value = Math.max(3, minL);
+                    if (moveEl && Number(moveEl.value) === 0) moveEl.value = 20;
+                    if (scoutEl && Number(scoutEl.value) === 0) scoutEl.value = 4;
+                } else if (curCat === 4 || curCat === 5) {
+                    if (branchEl) branchEl.value = '7';
+                    if (lcatEl) lcatEl.value = 'None';
+                    if (leadEl && Number(leadEl.value) < 1) leadEl.value = 1;
+                    if (moveEl && Number(moveEl.value) === 0) moveEl.value = 25;
+                    if (scoutEl && Number(scoutEl.value) === 0) scoutEl.value = 5;
+                } else if (curCat === 8) {
+                    if (branchEl) branchEl.value = '5';
+                    if (lcatEl) lcatEl.value = 'None';
+                    if (leadEl) leadEl.value = 0;
+                    if (moveEl) moveEl.value = 0;
+                    if (scoutEl) scoutEl.value = 0;
                 }
-                if (leadEl) {
-                    leadEl.disabled = false;
-                    leadEl.min = minLead;
-                    if (Number(leadEl.value) < minLead) leadEl.value = Math.max(3, minLead);
+            }
+
+            if (isoEl) {
+                isoEl.disabled = !isMapUnit;
+                isoEl.style.opacity = isMapUnit ? '1' : '0.45';
+                if (isMapUnit && !currentOpenedUnit?.is_leader && isoEl.value) {
+                    draftAssets.iso = isoEl.value;
+                    dirtyAssets.iso = true;
                 }
-                if (moveEl) { if (Number(moveEl.value) === 0) moveEl.value = 20; moveEl.disabled = false; }
-                if (scoutEl) { if (Number(scoutEl.value) === 0) scoutEl.value = 4; scoutEl.disabled = false; }
-                if (waterEl) waterEl.disabled = false;
-                if (flyEl) flyEl.disabled = false;
-                leaderDiv.style.opacity = '1';
+            }
+
+            if (leaderDiv) {
+                leaderDiv.style.opacity = isMapUnit ? '1' : '0.65';
             }
         }
 
@@ -3229,12 +3197,14 @@
                 ? [0, 1, 2, 3, 4, 5].map(i => (document.getElementById(`edit-umodif-${i}`)?.value || '').trim().toUpperCase())
                 : undefined;
 
-            const minLeadSubmit = getCurrentEditingIsSmall() ? 1 : 2;
-            const rawLeadVal = parseInt(document.getElementById('edit-ldr-lead')?.value ?? 3, 10);
-            const leaderPayload = (currentOpenedUnit.is_leader || isAdvancedEdit) ? {
-                leadership: Math.max(minLeadSubmit, Math.min(6, isNaN(rawLeadVal) ? 3 : rawLeadVal)),
-                move: parseInt(document.getElementById('edit-ldr-move')?.value ?? 20, 10),
-                scout: parseInt(document.getElementById('edit-ldr-scout')?.value ?? 4, 10)
+            const curUcatSubmit = parseInt(document.getElementById('adv-ucat')?.value ?? (currentOpenedUnit.raw_dbf?.UNIT_CAT ?? 0), 10);
+            const isMapCatSubmit = [1, 2, 4, 5].includes(curUcatSubmit);
+            const minLeadSubmit = (curUcatSubmit === 2) ? (getCurrentEditingIsSmall() ? 1 : 2) : (isMapCatSubmit ? 1 : 0);
+            const rawLeadVal = parseInt(document.getElementById('edit-ldr-lead')?.value ?? 1, 10);
+            const leaderPayload = (isMapCatSubmit || isAdvancedEdit) ? {
+                leadership: Math.max(minLeadSubmit, Math.min(6, isNaN(rawLeadVal) ? minLeadSubmit : rawLeadVal)),
+                move: parseInt(document.getElementById('edit-ldr-move')?.value ?? 0, 10),
+                scout: parseInt(document.getElementById('edit-ldr-scout')?.value ?? 0, 10)
             } : {};
 
             const editedAttacks = draftAttacks.map((atk, idx) => {

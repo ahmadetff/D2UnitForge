@@ -459,12 +459,14 @@ def build_units_metadata():
             if t:
                 dyn_upgr[lbl] = t
 
-        is_leader = (unit.get("UNIT_CAT") == 2)
+        u_cat_val = int(unit.get("UNIT_CAT") or 0)
+        is_leader = (u_cat_val == 2)
+        has_map_stats = (u_cat_val in (1, 2, 4, 5))
         leader_stats = {
-            "Лидерство": unit.get("LEADERSHIP", 0),
-            "Очки движения": unit.get("MOVE", 0),
-            "Обзор": unit.get("SCOUT", 0),
-        } if is_leader else {}
+            "Лидерство": unit.get("LEADERSHIP") or 0,
+            "Очки движения": unit.get("MOVE") or 0,
+            "Обзор": unit.get("SCOUT") or 0,
+        } if has_map_stats else {}
 
         def _parse_cda_dict(u_rec):
             if not u_rec:
@@ -2415,6 +2417,7 @@ def apply_building_text_change(bid, new_title, new_desc):
 def save_edited_unit(payload):
     """Сохраняет все изменения юнита: mode='overwrite' (оригинал) или mode='clone' (клон)."""
     global RES
+    payload = plugin_loader.PLUGIN_CTX.apply_filters("on_before_unit_save", payload)
     mode = payload.get("mode", "clone")
     src_uid = str(payload.get("unit_id", "")).strip().lower()
     new_name = str(payload.get("name", "")).strip()
@@ -2968,6 +2971,7 @@ def save_edited_unit(payload):
         src_u_rec = src_row
     target_ucat = int(adv_dbf["UNIT_CAT"]) if (adv_dbf and "UNIT_CAT" in adv_dbf and adv_dbf["UNIT_CAT"] is not None) else int(src_u_rec["UNIT_CAT"] or 0)
     is_leader = (target_ucat == 2)
+    has_map_stats = (target_ucat in (1, 2, 4, 5))
 
     if target_ucat == 8:
         att_by_id = {clean_id(r.get("ATT_ID")).lower(): r for r in gattacks_rows if clean_id(r.get("ATT_ID"))}
@@ -2990,9 +2994,9 @@ def save_edited_unit(payload):
                 return False, "Стражу столицы нельзя назначать атаки двойника и превращения (классы 20, 21 и 22) — это вызывает вылет при осаде столицы.", ""
 
     leader_updates = {}
-    if is_leader and leader_in:
+    if has_map_stats and leader_in:
         if "leadership" in leader_in:
-            leader_updates["LEADERSHIP"] = max(1, min(6, int(leader_in["leadership"] if leader_in["leadership"] is not None else 3)))
+            leader_updates["LEADERSHIP"] = max(1, min(6, int(leader_in["leadership"] if leader_in["leadership"] is not None else 1)))
         if "move" in leader_in:
             leader_updates["MOVE"] = max(1, min(99, int(leader_in["move"] if leader_in["move"] is not None else 20)))
         if "scout" in leader_in:
@@ -3082,22 +3086,17 @@ def save_edited_unit(payload):
                 t_dyn.close()
                 root_cfg.ensure_dbf_integrity(gdyn_path)
             u_cat_ow = int(extra_ow_fields.get("UNIT_CAT", src_u_rec["UNIT_CAT"] or 0))
-            if u_cat_ow != 2:
-                extra_ow_fields.update({"MOVE": 0, "SCOUT": None, "LEADERSHIP": None, "LEADER_CAT": None})
-                if u_cat_ow == 8:
-                    extra_ow_fields["BRANCH"] = 5
-            else:
+            if "LEADER_CAT" in adv_dbf:
                 lcat_raw = str(adv_dbf.get("LEADER_CAT", "None")).strip()
-                lcat_int = 1 if lcat_raw in ("", "None", "0") else int(lcat_raw)
-                extra_ow_fields["LEADER_CAT"] = lcat_int
-                extra_ow_fields["BRANCH"] = 5
-                is_small_ow = bool(extra_ow_fields.get("SIZE_SMALL", src_u_rec["SIZE_SMALL"] in (True, "T", 1)))
-                min_lead_ow = 1 if is_small_ow else 2
+                extra_ow_fields["LEADER_CAT"] = None if lcat_raw in ("", "None", "0") else int(lcat_raw)
+            if u_cat_ow in (1, 2, 4, 5):
                 if adv_dbf.get("CAN_FLY"):
                     extra_ow_fields["WATER_ONLY"] = False
-                extra_ow_fields["MOVE"] = max(1, int(leader_updates.get("MOVE") if "MOVE" in leader_updates else (adv_dbf.get("MOVE") or 20)))
-                extra_ow_fields["SCOUT"] = max(0, int(leader_updates.get("SCOUT") if "SCOUT" in leader_updates else (adv_dbf.get("SCOUT") if adv_dbf.get("SCOUT") is not None else 4)))
-                extra_ow_fields["LEADERSHIP"] = max(min_lead_ow, int(leader_updates.get("LEADERSHIP") if "LEADERSHIP" in leader_updates else (adv_dbf.get("LEADERSHIP") or 3)))
+                extra_ow_fields["MOVE"] = max(1, int(leader_updates.get("MOVE") if "MOVE" in leader_updates else (adv_dbf.get("MOVE") or src_u_rec["MOVE"] or 20)))
+                extra_ow_fields["SCOUT"] = max(0, int(leader_updates.get("SCOUT") if "SCOUT" in leader_updates else (adv_dbf.get("SCOUT") if adv_dbf.get("SCOUT") is not None else (src_u_rec["SCOUT"] if src_u_rec["SCOUT"] is not None else 4))))
+                extra_ow_fields["LEADERSHIP"] = max(1, int(leader_updates.get("LEADERSHIP") if "LEADERSHIP" in leader_updates else (adv_dbf.get("LEADERSHIP") or src_u_rec["LEADERSHIP"] or 1)))
+            elif u_cat_ow != orig_cat:
+                extra_ow_fields.update({"MOVE": 0, "SCOUT": None, "LEADERSHIP": None, "LEADER_CAT": None})
 
         if need_write_gunits:
             upd = {
@@ -3135,42 +3134,35 @@ def save_edited_unit(payload):
                     extra_unit_fields[cost_col] = f"g{max(0, min(9999, g_num)):04d}:r0000:y0000:e0000:w0000"
 
             u_cat = int(extra_unit_fields.get("UNIT_CAT", unit_data.get("UNIT_CAT") or 0))
-            if u_cat != 2:
-                extra_unit_fields.update({"MOVE": 0, "SCOUT": None, "LEADERSHIP": None, "LEADER_CAT": None})
-                if u_cat == 8:
-                    extra_unit_fields["BRANCH"] = 5
-                else:
-                    cur_br = int(extra_unit_fields.get("BRANCH", unit_data.get("BRANCH") or 0))
-                    if cur_br == 5:
-                        extra_unit_fields["BRANCH"] = 0
-            else:
+            if "LEADER_CAT" in adv_dbf:
                 lcat_raw = str(adv_dbf.get("LEADER_CAT", "None")).strip()
-                lcat_int = 1 if lcat_raw in ("", "None", "0") else int(lcat_raw)
-                extra_unit_fields["LEADER_CAT"] = lcat_int
-                extra_unit_fields["BRANCH"] = 5
-                is_small_u = bool(extra_unit_fields.get("SIZE_SMALL", unit_data.get("SIZE_SMALL") in (True, "T", 1)))
-                min_lead = 1 if is_small_u else 2
+                extra_unit_fields["LEADER_CAT"] = None if lcat_raw in ("", "None", "0") else int(lcat_raw)
+            if u_cat in (1, 2, 4, 5):
                 if adv_dbf.get("CAN_FLY"):
                     extra_unit_fields["WATER_ONLY"] = False
-                extra_unit_fields["MOVE"] = max(1, int(leader_updates.get("MOVE") if "MOVE" in leader_updates else (adv_dbf.get("MOVE") or 20)))
-                extra_unit_fields["SCOUT"] = max(0, int(leader_updates.get("SCOUT") if "SCOUT" in leader_updates else (adv_dbf.get("SCOUT") if adv_dbf.get("SCOUT") is not None else 4)))
-                extra_unit_fields["LEADERSHIP"] = max(min_lead, int(leader_updates.get("LEADERSHIP") if "LEADERSHIP" in leader_updates else (adv_dbf.get("LEADERSHIP") or 3)))
+                extra_unit_fields["MOVE"] = max(1, int(leader_updates.get("MOVE") if "MOVE" in leader_updates else (adv_dbf.get("MOVE") or unit_data.get("MOVE") or 20)))
+                extra_unit_fields["SCOUT"] = max(0, int(leader_updates.get("SCOUT") if "SCOUT" in leader_updates else (adv_dbf.get("SCOUT") if adv_dbf.get("SCOUT") is not None else (unit_data.get("SCOUT") if unit_data.get("SCOUT") is not None else 4))))
+                extra_unit_fields["LEADERSHIP"] = max(1, int(leader_updates.get("LEADERSHIP") if "LEADERSHIP" in leader_updates else (adv_dbf.get("LEADERSHIP") or unit_data.get("LEADERSHIP") or 1)))
+                if u_cat == 2:
+                    lcat_int = extra_unit_fields.get("LEADER_CAT") or 1
+                    cur_abil = clean_id(unit_data.get("ABIL_TXT")).lower()
+                    if not cur_abil or cur_abil == "g000000000":
+                        donor_ldr = next(
+                            (
+                                r for r in gunits_rows
+                                if int(r.get("UNIT_CAT") or 0) == 2
+                                and int(r.get("LEADER_CAT") or 0) == lcat_int
+                                and clean_id(r.get("ABIL_TXT")).lower() not in ("", "g000000000")
+                            ),
+                            None,
+                        )
+                        if donor_ldr:
+                            extra_unit_fields["ABIL_TXT"] = clean_id(donor_ldr.get("ABIL_TXT")).lower()
+                        elif "x000tg0013" in existing_txt_ids:
+                            extra_unit_fields["ABIL_TXT"] = "x000tg0013"
+            elif u_cat != int(unit_data.get("UNIT_CAT") or 0):
+                extra_unit_fields.update({"MOVE": 0, "SCOUT": None, "LEADERSHIP": None, "LEADER_CAT": None})
                 # У лидера обязательно должен быть заполнен ABIL_TXT, иначе игра вылетает
-                cur_abil = clean_id(unit_data.get("ABIL_TXT")).lower()
-                if not cur_abil or cur_abil == "g000000000":
-                    donor_ldr = next(
-                        (
-                            r for r in gunits_rows
-                            if int(r.get("UNIT_CAT") or 0) == 2
-                            and int(r.get("LEADER_CAT") or 0) == lcat_int
-                            and clean_id(r.get("ABIL_TXT")).lower() not in ("", "g000000000")
-                        ),
-                        None,
-                    )
-                    if donor_ldr:
-                        extra_unit_fields["ABIL_TXT"] = clean_id(donor_ldr.get("ABIL_TXT")).lower()
-                    elif "x000tg0013" in existing_txt_ids:
-                        extra_unit_fields["ABIL_TXT"] = "x000tg0013"
 
             # Обработка CDA (GDynUpgr.DBF)
             if not adv_dbf.get("cda_manual"):
@@ -3333,6 +3325,7 @@ def save_edited_unit(payload):
         }
         tasks_to_run.append(clone_item)
         clone_everywhere_mod.clone_unit_everywhere(game_root, tasks_to_run)
+        plugin_loader.PLUGIN_CTX.emit("on_after_clone_assets", unit_id=final_uid.upper(), tasks=tasks_to_run, mode=mode)
 
         # Полностью пересоздаём менеджер ресурсов и очищаем все глобальные кэши parsers.py
         image_cache.clear()
@@ -4064,6 +4057,13 @@ def validate_database_integrity():
             aname = txt_map.get(clean_id(r.get("NAME_TXT")).upper(), aid)
             add_issue("critical", "Gtransf.dbf", aid, aname, f"У атаки призыва/трансформации {aid} («{aname}») не назначен ни один юнит в Gtransf.dbf!")
 
+    issues = plugin_loader.PLUGIN_CTX.apply_filters(
+        "on_validate_db",
+        issues,
+        unit_map=unit_map,
+        att_map=att_map,
+        txt_map=txt_map,
+    )
     crit_cnt = sum(1 for x in issues if x["severity"] == "critical")
     warn_cnt = sum(1 for x in issues if x["severity"] == "warning")
     return {

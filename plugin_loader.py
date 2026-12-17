@@ -17,6 +17,7 @@ class PluginContext:
         self.post_routes: dict[str, callable] = {}
         self.hooks: dict[str, list[callable]] = {}
         self.ui_snippets: list[str] = []
+        self.menu_buttons: list[dict] = []
         self.all_plugins: list[dict] = []
 
         self.config = root_cfg
@@ -49,6 +50,28 @@ class PluginContext:
             except Exception as exc:
                 print(f"[PluginHook:{event_name}] Ошибка в плагине: {exc}")
                 traceback.print_exc()
+
+    def apply_filters(self, event_name: str, value, **kwargs):
+        """Прогоняет объект (кадр Image, payload, список проверок) через цепочку обработчиков плагинов."""
+        cur = value
+        for cb in self.hooks.get(event_name, []):
+            try:
+                res = cb(self, cur, **kwargs)
+                if res is not None:
+                    cur = res
+            except Exception as exc:
+                print(f"[PluginFilter:{event_name}] Ошибка в плагине: {exc}")
+                traceback.print_exc()
+        return cur
+
+    def add_menu_button(self, btn_id: str, label: str, onclick_js: str, title: str = ""):
+        """Регистрирует кнопку плагина для автоматической вставки в левое меню #side-drawer."""
+        self.menu_buttons.append({
+            "id": str(btn_id),
+            "label": str(label),
+            "onclick": str(onclick_js),
+            "title": str(title or label),
+        })
 
     def inject_html(self, html_or_script: str):
         if html_or_script and html_or_script.strip():
@@ -119,6 +142,7 @@ def load_all_plugins() -> PluginContext:
     PLUGIN_CTX.post_routes.clear()
     PLUGIN_CTX.hooks.clear()
     PLUGIN_CTX.ui_snippets.clear()
+    PLUGIN_CTX.menu_buttons.clear()
     PLUGIN_CTX.all_plugins.clear()
 
     for py_file in sorted(plugins_dir.glob("*.py")):
@@ -229,7 +253,35 @@ _MANAGER_UI = """
 
 
 def apply_plugin_ui(html_text: str) -> str:
-    combined = _MANAGER_UI + ("\n" + "\n".join(PLUGIN_CTX.ui_snippets) if PLUGIN_CTX.ui_snippets else "")
+    menu_btns_js = ""
+    if PLUGIN_CTX.menu_buttons:
+        btns_json = json.dumps(PLUGIN_CTX.menu_buttons, ensure_ascii=False)
+        menu_btns_js = f"""
+<script>
+(function() {{
+  const btns = {btns_json};
+  function mountPluginMenuButtons() {{
+    const anchor = document.getElementById('btn-plugins');
+    if (!anchor) return;
+    let lastEl = anchor;
+    for (const b of btns) {{
+      if (document.getElementById(b.id)) continue;
+      const el = document.createElement('button');
+      el.id = b.id;
+      el.className = 'drawer-btn';
+      el.innerHTML = `<span>${{b.label}}</span>`;
+      el.title = b.title || b.label;
+      el.setAttribute('onclick', b.onclick);
+      lastEl.insertAdjacentElement('afterend', el);
+      lastEl = el;
+    }}
+  }}
+  document.addEventListener('DOMContentLoaded', mountPluginMenuButtons);
+  mountPluginMenuButtons();
+}})();
+</script>
+"""
+    combined = _MANAGER_UI + menu_btns_js + ("\n" + "\n".join(PLUGIN_CTX.ui_snippets) if PLUGIN_CTX.ui_snippets else "")
     block = "\n<!-- D2UnitForge Plugins -->\n" + combined + "\n"
     if "</body>" in html_text:
         return html_text.replace("</body>", block + "</body>", 1)
