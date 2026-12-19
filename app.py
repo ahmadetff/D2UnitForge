@@ -4133,9 +4133,9 @@ if __name__ == "__main__":
     if getattr(sys, "stderr", None) is None:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
     try:
+        plugin_loader.load_all_plugins()
         root_cfg.ensure_zero_backup(root_cfg.GAME_DIR)
         batch_detach.run_detach_all_base_units(root_cfg.GAME_DIR, dry_run=False)
-        plugin_loader.load_all_plugins()
         RES.build_indexes()
         build_units_metadata()
 
