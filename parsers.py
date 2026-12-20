@@ -246,17 +246,11 @@ def parse_midgard_wdb(filepath):
     unit_voices = {}
     candidates = {}
 
-    # Ищем все вхождения реплик юнитов (G000UU...) напрямую без привязки к начальному смещению
-    search_pos = 0
-    while True:
-        idx = cat_data.find(b"G000UU", search_pos)
-        if idx == -1:
-            break
-        search_pos = idx + 6
-
-        if idx >= 4 and idx + 16 <= len(cat_data):
+    for m in re.finditer(rb"G\d{3}UU[0-9A-Z]{4}", cat_data):
+        idx = m.start()
+        if idx >= 4 and idx + 20 <= len(cat_data):
             wav_uid, = struct.unpack_from('<I', cat_data, idx - 4)
-            raw_name = cat_data[idx : idx + 16]
+            raw_name = cat_data[idx : idx + 20]
             end = raw_name.find(b'\x00')
             full_id = (raw_name[:end] if end != -1 else raw_name).decode('ascii', errors='ignore').upper()
 
@@ -264,11 +258,9 @@ def parse_midgard_wdb(filepath):
                 unit_id = full_id[:10]
                 candidates.setdefault(unit_id, []).append((full_id, blocks[wav_uid]))
 
-    # Выбираем лучшую реплику обращения для каждого лидера
     for unit_id, wav_list in candidates.items():
         wav_list.sort(key=lambda item: (0 if ("ACK1" in item[0] or "SEL" in item[0]) else (1 if "ACK" in item[0] else 2), item[0]))
-        best_entry = wav_list[0]
-        wav_bytes = best_entry[1]
+        wav_bytes = wav_list[0][1]
         unit_voices[unit_id] = f"data:audio/wav;base64,{base64.b64encode(wav_bytes).decode('utf-8')}"
 
     print(f"  Загружено голосовых реплик лидеров: {len(unit_voices)}")
@@ -571,26 +563,34 @@ def parse_events_ff(filepath):
 
     images_raw = {u: b for u, b in blocks.items() if u in uid_to_name and b.startswith(b'\x89PNG')}
     idx_records = []
-
-    if idx_data:
+    if idx_data and len(idx_data) >= 8:
+        rec_count, first_fid = struct.unpack_from('<II', idx_data, 0)
         p = 8
-        rec_count, = struct.unpack_from('<I', idx_data, 0)
         for _ in range(rec_count):
+            if p >= len(idx_data):
+                break
             name_end = idx_data.find(b'\x00', p)
-            if name_end == -1 or name_end + 13 > len(idx_data):
+            if name_end == -1:
                 break
             name = idx_data[p:name_end].decode('ascii', errors='ignore').upper()
             p = name_end + 1
-            a, b, c = struct.unpack_from('<III', idx_data, p)
-            p += 12
+            if p + 12 <= len(idx_data):
+                a, b, c = struct.unpack_from('<III', idx_data, p)
+                p += 12
+            elif p + 8 <= len(idx_data):
+                a, b = struct.unpack_from('<II', idx_data, p)
+                c = None
+                p += 8
+            else:
+                break
             idx_records.append({'name': name, 'a': a, 'b': b, 'c': c})
-        idx_records.sort(key=lambda x: x['name'])
+
+        for i, rec in enumerate(idx_records):
+            rec['own_fid'] = first_fid if i == 0 else idx_records[i - 1]['c']
 
     portraits = {}
-    for i, rec in enumerate(idx_records):
-        if i == 0:
-            continue
-        png_uid, desc_a, desc_b = idx_records[i-1]['c'], rec['a'], rec['b']
+    for rec in idx_records:
+        png_uid, desc_a, desc_b = rec.get('own_fid'), rec['a'], rec['b']
         if png_uid in images_raw and desc_b > 0 and desc_a + desc_b <= len(images_opt_data):
             try:
                 desc_bytes = images_opt_data[desc_a : desc_a + desc_b]
@@ -665,29 +665,35 @@ def parse_iso_ff(filepath):
     name_to_uid = {}
     name_to_anim = {}
     
-    # Ищем блоки динамически по окончанию имени
-    idx_uid = next((uid for n, uid in [(fl_data[p:p+256].split(b'\x00')[0].decode('ascii', errors='ignore').upper(), struct.unpack_from('<I', fl_data, p+256)[0]) for p in range(4, len(fl_data), 260) if p+260 <= len(fl_data)] if n.endswith("INDEX.OPT")), None)
-    anims_uid = next((uid for n, uid in [(fl_data[p:p+256].split(b'\x00')[0].decode('ascii', errors='ignore').upper(), struct.unpack_from('<I', fl_data, p+256)[0]) for p in range(4, len(fl_data), 260) if p+260 <= len(fl_data)] if n.endswith("ANIMS.OPT")), None)
-    
+    cat_entries = [
+        (fl_data[p:p+256].split(b'\x00')[0].decode('ascii', errors='ignore').upper(), struct.unpack_from('<I', fl_data, p+256)[0])
+        for p in range(4, len(fl_data), 260) if p + 260 <= len(fl_data)
+    ]
+    idx_uid = next((uid for n, uid in cat_entries if n.endswith("INDEX.OPT")), None)
+    anims_uid = next((uid for n, uid in cat_entries if n.endswith("ANIMS.OPT")), None)
+    img_opt_uid = next((uid for n, uid in cat_entries if n.endswith("IMAGES.OPT")), None)
+
     idx_data = blocks.get(idx_uid, b"") if idx_uid else b""
     anim_data = blocks.get(anims_uid, b"") if anims_uid else b""
-    
+    img_opt_data = blocks.get(img_opt_uid, b"") if img_opt_uid else b""
+
     if idx_data:
         idx_count = struct.unpack_from('<I', idx_data, 0)[0]
-        p = 4 
+        p = 4
         for _ in range(idx_count):
             fid = struct.unpack_from('<I', idx_data, p)[0]
             p += 4
             name_end = idx_data.find(b'\x00', p)
-            if name_end == -1: break
+            if name_end == -1:
+                break
             name = idx_data[p:name_end].decode('ascii', errors='ignore').upper()
             p = name_end + 1
             anim_offset = struct.unpack_from('<I', idx_data, p)[0]
             p += 8
             name_to_uid[name] = fid
             name_to_anim[name] = anim_offset
-            
-    return raw_images, name_to_uid, name_to_anim, blocks.get(57945, b""), anim_data
+
+    return raw_images, name_to_uid, name_to_anim, img_opt_data, anim_data
 
 def build_frame_index(img_map):
     print("  Индексируем IMAGES.OPT...")
@@ -1591,24 +1597,33 @@ class OnTheFlyResourceManager:
         self.events_raw = {u: b for u, b in blocks.items() if u in uid_to_name and b.startswith(b"\x89PNG")}
 
         idx_records = []
-        if idx_data:
+        if idx_data and len(idx_data) >= 8:
+            rec_count, first_fid = struct.unpack_from("<II", idx_data, 0)
             p = 8
-            rec_count, = struct.unpack_from("<I", idx_data, 0)
             for _ in range(rec_count):
+                if p >= len(idx_data):
+                    break
                 name_end = idx_data.find(b"\x00", p)
-                if name_end == -1 or name_end + 13 > len(idx_data):
+                if name_end == -1:
                     break
                 name = idx_data[p:name_end].decode("ascii", errors="ignore").upper()
                 p = name_end + 1
-                a, b, c = struct.unpack_from("<III", idx_data, p)
-                p += 12
+                if p + 12 <= len(idx_data):
+                    a, b, c = struct.unpack_from("<III", idx_data, p)
+                    p += 12
+                elif p + 8 <= len(idx_data):
+                    a, b = struct.unpack_from("<II", idx_data, p)
+                    c = None
+                    p += 8
+                else:
+                    break
                 idx_records.append({"name": name, "a": a, "b": b, "c": c})
-            idx_records.sort(key=lambda x: x["name"])
 
-        for i, rec in enumerate(idx_records):
-            if i == 0:
-                continue
-            png_uid, desc_a, desc_b = idx_records[i - 1]["c"], rec["a"], rec["b"]
+            for i, rec in enumerate(idx_records):
+                rec["own_fid"] = first_fid if i == 0 else idx_records[i - 1]["c"]
+
+        for rec in idx_records:
+            png_uid, desc_a, desc_b = rec.get("own_fid"), rec["a"], rec["b"]
             if png_uid in self.events_raw and desc_b > 0 and desc_a + desc_b <= len(opt_data):
                 self.portraits_map[rec["name"]] = ("slice", png_uid, opt_data[desc_a:desc_a + desc_b])
 
@@ -1625,15 +1640,11 @@ class OnTheFlyResourceManager:
         blocks = self._read_mqrc_blocks(filepath)
         cat_data = blocks.get(1, b"")
         candidates = {}
-        search_pos = 0
-        while True:
-            idx = cat_data.find(b"G000UU", search_pos)
-            if idx == -1:
-                break
-            search_pos = idx + 6
-            if idx >= 4 and idx + 16 <= len(cat_data):
+        for m in re.finditer(rb"G\d{3}UU[0-9A-Z]{4}", cat_data):
+            idx = m.start()
+            if idx >= 4 and idx + 20 <= len(cat_data):
                 wav_uid, = struct.unpack_from("<I", cat_data, idx - 4)
-                raw_name = cat_data[idx:idx + 16]
+                raw_name = cat_data[idx:idx + 20]
                 end = raw_name.find(b"\x00")
                 full_id = (raw_name[:end] if end != -1 else raw_name).decode("ascii", errors="ignore").upper()
                 if len(full_id) >= 10 and wav_uid in blocks and blocks[wav_uid].startswith(b"RIFF"):
@@ -1680,10 +1691,6 @@ class OnTheFlyResourceManager:
         if not target_uid or target_uid == "G000000000":
             return None
         prefixes = [target_uid]
-        if target_uid.startswith("G000"):
-            tail = target_uid[4:]
-            for gp in ("G001", "G002", "G003"):
-                prefixes.append(gp + tail)
         cands = []
         for pref in prefixes:
             for k in self.bat_slices.keys():

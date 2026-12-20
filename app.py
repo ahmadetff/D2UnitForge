@@ -334,13 +334,13 @@ def build_units_metadata():
         donor_by_atk = attack_to_unit.get(atk1_uid)
 
         port_key = ""
-        for cand in (uid, base_uid, name_txt_to_uid.get(name_ref.upper()), donor_by_atk, prev_uid):
+        for cand in (uid, base_uid):
             if cand and cand != "G000000000" and cand in RES.portraits_map:
                 port_key = cand
                 break
 
         bat_key = None
-        for cand in (uid, base_uid, donor_by_atk, prev_uid):
+        for cand in (uid, base_uid):
             if cand and cand != "G000000000":
                 bat_key = RES.find_best_battle_key(cand)
                 if bat_key:
@@ -4031,7 +4031,7 @@ def validate_database_integrity():
             if fn.upper() == "RACE_ID":
                 continue
             sval = clean_id(val).upper()
-            if sval.startswith("G000UU") and sval != "G000000000" and sval not in unit_map:
+            if len(sval) == 10 and sval.startswith("G") and sval[4:6] == "UU" and sval != "G000000000" and sval not in unit_map:
                 add_issue("critical", "GRace.dbf", race_id, race_id, f"Поле {fn} расы {race_id} ссылается на несуществующего юнита {sval}.")
 
     # Проверка GMabi.dbf и GLabi.dbf

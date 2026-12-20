@@ -217,10 +217,19 @@ def inject_full_unit_anims_to_batunits(
                 seqs_to_clear.add(f"{uid}{d2c}A1{side}")
                 seqs_to_clear.add(f"{uid}{d2c}S1{side}")
 
+    removed_fids = set()
     for fn in list(ff.files.keys()):
         up = fn.upper()
         if any(up.startswith(p) for p in prefixes_to_clear) or any(up.startswith(s) for s in seqs_to_clear):
-            del ff.files[fn]
+            removed_fids.add(ff.files.pop(fn))
+
+    still_used_fids = set(ff.files.values())
+    for fid in (removed_fids - still_used_fids):
+        if fid > 10:
+            rec = ff.active_records.pop(fid, None)
+            ff.all_records.pop(fid, None)
+            if rec and rec in ff.record_list:
+                ff.record_list.remove(rec)
 
     count = cue.read_u32(idx_data, 0)
     records = []
@@ -509,6 +518,20 @@ def inject_full_unit_anims_to_batunits(
     del ff, idx_data, img_buf, anims_buf, records, new_idx
     import gc
     gc.collect()
+
+    if gdir and "ATKA" in slots_payload:
+        new_atk_frames = len((slots_payload.get("ATKA") or {}).get("A00") or [])
+        wdt_path = Path(gdir) / "Sounds" / "Battle.wdt"
+        if new_atk_frames > 0 and wdt_path.exists():
+            wdt_sync = cue.BattleWdtHandler(wdt_path)
+            if uid in wdt_sync.units:
+                u_snd = wdt_sync.units[uid]
+                new_end = max(0, new_atk_frames - 1)
+                u_snd["end_atk"] = new_end
+                if int(u_snd.get("begin_atk") or 0) > new_end:
+                    u_snd["begin_atk"] = max(0, new_end // 2)
+                wdt_sync.save(wdt_path)
+
 
     return f"Успешно вшито в {uid}: " + ", ".join(injected_summary)
 
@@ -1351,10 +1374,19 @@ def inject_iso_unit_anims_to_isounit(
         seqs_to_clear.add(f"{uid}SMOV{d_idx}")
 
     frame_prefixes = (f"{uid}ST", f"{uid}SS", f"{uid}MV", f"{uid}SM", f"{uid}SH")
+    removed_fids = set()
     for fn in list(ff.files.keys()):
         up = fn.upper()
         if up.startswith(frame_prefixes) or up in seqs_to_clear:
-            del ff.files[fn]
+            removed_fids.add(ff.files.pop(fn))
+
+    still_used_fids = set(ff.files.values())
+    for fid in (removed_fids - still_used_fids):
+        if fid > 10:
+            rec = ff.active_records.pop(fid, None)
+            ff.all_records.pop(fid, None)
+            if rec and rec in ff.record_list:
+                ff.record_list.remove(rec)
 
     count = cue.read_u32(idx_data, 0)
     records = []
@@ -2538,13 +2570,8 @@ def handle_get(handler, path: str) -> bool:
         mgr = OnTheFlyResourceManager()
         mgr._index_batunits(batunits_ff)
 
-        uid_cands = [t_uid]
-        if t_uid.startswith("G000") and len(t_uid) >= 10:
-            u_tail = t_uid[4:]
-            uid_cands.extend([f"G001{u_tail}", f"G002{u_tail}", f"G003{u_tail}"])
-
         all_slice_keys = sorted(mgr.bat_slices.keys())
-        eff_bat_uid = next((c for c in uid_cands if any(k.startswith(c) for k in all_slice_keys)), t_uid)
+        eff_bat_uid = t_uid
 
         anims = []
         for up in all_slice_keys:
@@ -2620,7 +2647,7 @@ def handle_get(handler, path: str) -> bool:
                     else:
                         iso_frames_meta[up_i] = (fid_i, off_i)
 
-                eff_iso_uid = next((c for c in uid_cands if any(k.startswith(c) for k in all_iso_seqs)), t_uid)
+                eff_iso_uid = t_uid
                 iso_seqs = {k: v for k, v in all_iso_seqs.items() if k.startswith(eff_iso_uid)}
 
                 iso_atlases = {}

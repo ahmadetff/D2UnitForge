@@ -162,16 +162,21 @@ class BattleWdtHandler(MqdbBase):
 
     @staticmethod
     def _decode_raw_uid(raw_uid: int) -> str:
-        mod_num = (raw_uid >> 24) & 0xFF
+        mod_num = (raw_uid >> 22) & 0xFF
         return f"G{mod_num:03d}UU{raw_uid & 0xFFFF:04X}"
 
     def _encode_raw_uid(self, uid_str: str) -> int:
         u = uid_str.strip().upper()
         mod_num = int(u[1:4]) if (len(u) >= 4 and u.startswith("G") and u[1:4].isdigit()) else 0
         hex_tail = u[6:] if len(u) > 6 else u[-4:]
-        hex_part = int(hex_tail, 16) if all(c in "0123456789ABCDEF" for c in hex_tail) else 0
-        base_type = (self.unit_prefix_mask & 0x00FF0000) or 0x00060000
-        return ((mod_num & 0xFF) << 24) | base_type | (hex_part & 0xFFFF)
+        if all(c in "0123456789ABCDEF" for c in hex_tail):
+            idx_part = int(hex_tail, 16)
+        elif all(c in "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ" for c in hex_tail):
+            idx_part = int(hex_tail, 36)
+        else:
+            idx_part = 0
+        base_type = (self.unit_prefix_mask & 0x003F0000) or 0x00060000
+        return ((mod_num & 0xFF) << 22) | base_type | (idx_part & 0xFFFF)
 
     def _parse_sndinfo(self):
         rec = self.active_records[self.files["SNDINFO.DAT"]]
@@ -179,8 +184,9 @@ class BattleWdtHandler(MqdbBase):
         count = read_i32(data, 0)
         off = 4
         for _ in range(count):
-            raw_uid = read_i32(data, off)
-            self.unit_prefix_mask = raw_uid & 0x00FF0000
+            raw_uid = read_u32(data, off)
+            if (raw_uid & 0x00FF0000) == 0x00060000:
+                self.unit_prefix_mask = 0x00060000
             uid_str = self._decode_raw_uid(raw_uid)
             b_atk, e_atk = struct.unpack_from('<ii', data, off + 40)
             b_hit, e_hit = struct.unpack_from('<ii', data, off + 84)
@@ -228,7 +234,14 @@ class BattleWdtHandler(MqdbBase):
             if not merged['walk_list'] and src['walk_list']:
                 merged['walk_list'] = src['walk_list']
 
-            if all(merged[k] for k in ('attack_list', 'hit1_list', 'hit2_list', 'damaged_list', 'walk_list')):
+            if merged['begin_atk'] == 0 and src['begin_atk'] > 0:
+                merged['begin_atk'] = src['begin_atk']
+                merged['end_atk'] = src['end_atk']
+            if merged['begin_hit'] == 0 and src['begin_hit'] > 0:
+                merged['begin_hit'] = src['begin_hit']
+                merged['end_hit'] = src['end_hit']
+
+            if all(merged[k] for k in ('attack_list', 'hit1_list', 'hit2_list', 'damaged_list', 'walk_list')) and merged['end_atk'] > 0:
                 break
 
         raw_id = self.units[t_uid]['raw_id'] if t_uid in self.units else self._encode_raw_uid(t_uid)
@@ -244,21 +257,22 @@ class BattleWdtHandler(MqdbBase):
         rec['real_size'] = len(new_data)
 
     def save(self, out_path: Path):
-        sorted_units = sorted(self.units.values(), key=itemgetter('raw_id'))
+        sorted_units = sorted(self.units.values(), key=lambda x: x['raw_id'] & 0xFFFFFFFF)
         snd_buf = bytearray(struct.pack('<i', len(sorted_units)))
         ids_buf = bytearray(struct.pack('<i', len(sorted_units)))
 
         for u in sorted_units:
-            ids_buf += struct.pack('<i', u['raw_id'])
+            uid_u32 = u['raw_id'] & 0xFFFFFFFF
+            ids_buf += struct.pack('<I', uid_u32)
             rec = bytearray(192)
-            struct.pack_into('<i', rec, 0, u['raw_id'])
-            rec[4:37] = pack_fixed_string(u['attack_list'], 33)
+            struct.pack_into('<I', rec, 0, uid_u32)
+            rec[4:37] = pack_fixed_string(u['attack_list'].lower(), 33)
             struct.pack_into('<ii', rec, 40, u['begin_atk'], u['end_atk'])
-            rec[48:81] = pack_fixed_string(u['hit1_list'], 33)
+            rec[48:81] = pack_fixed_string(u['hit1_list'].lower(), 33)
             struct.pack_into('<ii', rec, 84, u['begin_hit'], u['end_hit'])
-            rec[92:125] = pack_fixed_string(u['hit2_list'], 33)
-            rec[125:158] = pack_fixed_string(u['damaged_list'], 33)
-            rec[158:191] = pack_fixed_string(u['walk_list'], 33)
+            rec[92:125] = pack_fixed_string(u['hit2_list'].lower(), 33)
+            rec[125:158] = pack_fixed_string(u['damaged_list'].lower(), 33)
+            rec[158:191] = pack_fixed_string(u['walk_list'].lower(), 33)
             snd_buf += rec
 
         self._relocate_file("SNDINFO.DAT", bytes(snd_buf))
@@ -376,30 +390,12 @@ class GraphicsFfHandler(MqdbBase):
                 return fid
         return None
 
-    def _all_mod_prefixes(self) -> list[str]:
-        prefs = ["G000"]
-        for name in self.files:
-            if len(name) >= 6 and name.startswith("G") and name[1:4].isdigit() and name[4:6] == "UU":
-                gp = name[:4]
-                if gp not in prefs:
-                    prefs.append(gp)
-        return prefs
-
     def _resolve_donor_prefix(self, d_pref: str) -> str:
-        cands = [d_pref]
-        if len(d_pref) >= 4 and d_pref.startswith("G") and d_pref[1:4].isdigit():
-            for gp in self._all_mod_prefixes():
-                cp = gp + d_pref[4:]
-                if cp not in cands:
-                    cands.append(cp)
-        for cp in cands:
-            if any(name.startswith(cp) for name in self.files):
-                return cp
         return d_pref
 
     def _duplicate_file_records(self, d_pref: str, t_pref: str) -> dict[str, int]:
         """Физически копирует MQRC-блоки файлов донора в новые блоки с уникальными FID."""
-        real_d_pref = self._resolve_donor_prefix(d_pref)
+        real_d_pref = d_pref.upper()
         donor_fl = [(name, fid) for name, fid in self.files.items() if name.startswith(real_d_pref)]
         if not donor_fl:
             return {}
@@ -413,7 +409,6 @@ class GraphicsFfHandler(MqdbBase):
             if not src_rec:
                 continue
 
-            # Если целевая запись уже была — обновляем её блок, иначе создаем новый FID
             if new_name in self.files and self.files[new_name] != old_fid:
                 target_fid = self.files[new_name]
             else:
@@ -444,48 +439,25 @@ class GraphicsFfHandler(MqdbBase):
         idx_id = self._find_system_file("INDEX.OPT")
         anims_id = self._find_system_file("ANIMS.OPT")
         if idx_id and anims_id:
-            pref_pairs = [(d_pref, t_pref)]
-            if (len(d_pref) >= 4 and d_pref.startswith("G") and d_pref[1:4].isdigit()
-                    and len(t_pref) >= 4 and t_pref.startswith("G") and t_pref[1:4].isdigit()):
-                for gp in self._all_mod_prefixes():
-                    pair = (gp + d_pref[4:], gp + t_pref[4:])
-                    if pair not in pref_pairs:
-                        pref_pairs.append(pair)
-            for dp, tp in pref_pairs:
-                donor_fl = [(name, fid) for name, fid in self.files.items() if name.startswith(dp)]
-                for name, fid in donor_fl:
-                    self.files[tp + name[len(dp):]] = fid
+            donor_fl = [(name, fid) for name, fid in self.files.items() if name.startswith(d_pref)]
+            for name, fid in donor_fl:
+                self.files[t_pref + name[len(d_pref):]] = fid
             return self._clone_anim_ff(d_pref, t_pref, idx_id, anims_id)
 
         # 2. Атлас больших портретов (Events.ff: -INDEX.OPT + -IMAGES.OPT)
         ev_idx_id = self._find_system_file("INDEX.OPT")
         ev_img_id = self._find_system_file("IMAGES.OPT")
         if ev_idx_id and ev_img_id:
-            return self._clone_events_ff(d_pref.upper(), t_pref.upper(), ev_idx_id, ev_img_id, None)
+            return self._clone_events_ff(d_pref, t_pref, ev_idx_id, ev_img_id, None)
 
-        # 3. Обычные портреты (Faces.ff) — создаем физические копии блоков под t_pref
-        cloned_map = self._duplicate_file_records(d_pref, t_pref)
-        return len(cloned_map)
+        # 3. Обычные портреты (Faces.ff)
+        return len(self._duplicate_file_records(d_pref, t_pref))
 
     def _clone_anim_ff(self, d_pref: str, t_pref: str, idx_id: int, anims_id: int) -> int:
         idx_rec = self.active_records[idx_id]
         anims_rec = self.active_records[anims_id]
         idx_data = bytes(idx_rec['raw_block'][:idx_rec['size']])
         anims_buf = bytearray(anims_rec['raw_block'][:anims_rec['size']])
-
-        pref_pairs = [(d_pref, t_pref)]
-        if (len(d_pref) >= 4 and d_pref.startswith("G") and d_pref[1:4].isdigit()
-                and len(t_pref) >= 4 and t_pref.startswith("G") and t_pref[1:4].isdigit()):
-            for gp in self._all_mod_prefixes():
-                pair = (gp + d_pref[4:], gp + t_pref[4:])
-                if pair not in pref_pairs:
-                    pref_pairs.append(pair)
-
-        def _map_pref(s_up: str) -> str | None:
-            for dp, tp in pref_pairs:
-                if s_up.startswith(dp):
-                    return tp + s_up[len(dp):]
-            return None
 
         count = read_u32(idx_data, 0)
         records = []
@@ -499,11 +471,10 @@ class GraphicsFfHandler(MqdbBase):
             anim_off, seq = struct.unpack_from('<II', idx_data, p)
             p += 8
             up_n = name.upper()
-            if not any(up_n.startswith(tp) for _, tp in pref_pairs):
+            if not up_n.startswith(t_pref):
                 records.append((up_n, bytes(idx_data[start:p])))
-            mapped_n = _map_pref(up_n)
-            if mapped_n:
-                donor_items.append((mapped_n, fid, anim_off, seq))
+            if up_n.startswith(d_pref):
+                donor_items.append((t_pref + up_n[len(d_pref):], fid, anim_off, seq))
 
         for new_name, fid, anim_off, seq in donor_items:
             g_ptr = anim_off
@@ -535,6 +506,7 @@ class GraphicsFfHandler(MqdbBase):
         anims_rec['size'] = len(anims_buf)
         anims_rec['real_size'] = len(anims_buf)
         return len(donor_items)
+ 
 
     def _clone_events_ff(self, d_pref: str, t_pref: str, idx_id: int, img_id: int, new_png_fid: int | None = None) -> int:
         """Клонирует PNG-лист с уникальным FID и собирает дескриптор в -IMAGES.OPT без сдвига координат."""
@@ -576,9 +548,6 @@ class GraphicsFfHandler(MqdbBase):
         d_uid = d_pref.upper()
         t_uid = t_pref.upper()
         donor_rec = next((r for r in records if r['name'] == d_uid), None)
-        if not donor_rec and len(d_uid) >= 10:
-            tail = d_uid[4:]
-            donor_rec = next((r for r in records if len(r['name']) >= 10 and r['name'][4:] == tail), None)
         if not donor_rec:
             return 0
 
