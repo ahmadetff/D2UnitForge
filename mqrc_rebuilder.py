@@ -13,6 +13,173 @@ from clone_unit_everywhere import (
     read_fixed_string,
     pack_fixed_string,
 )
+from parsers import clean_id, load_dbf_data
+
+
+def _calc_real_img_len(img_buf: bytearray | bytes, off: int) -> int:
+    if off < 0 or off + 1039 > len(img_buf):
+        return -1
+    if bytes(img_buf[off : off + 3]) not in (b"\x00\xff\x00", b"\x00\x80\x00", b"\x00\x2c\x01"):
+        return -1
+    sc = struct.unpack_from("<I", img_buf, off + 1035)[0]
+    if sc == 0 or sc > 2000:
+        return -1
+    q = off + 1039
+    for _ in range(sc):
+        ez = img_buf.find(b"\x00", q)
+        if ez == -1 or ez + 13 > len(img_buf):
+            return -1
+        q = ez + 1
+        pc = struct.unpack_from("<I", img_buf, q)[0]
+        q += 12 + pc * 24
+        if q > len(img_buf):
+            return -1
+    return q - off
+
+
+def _repair_anim_index_tables(
+    idx_data: bytes,
+    img_raw: bytes,
+    anm_raw: bytes,
+    base_map: dict[str, str],
+) -> tuple[bytes, bytes, bytes, int, int]:
+    """Лечит повреждённые записи -INDEX.OPT / -IMAGES.OPT / -ANIMS.OPT в BatUnits.ff и ISOUnit.ff."""
+    img_buf = bytearray(img_raw)
+    anm_buf = bytearray(anm_raw)
+    cnt = read_u32(idx_data, 0)
+    p = 4
+    entries = []
+    valid_img_by_name: dict[str, tuple[int, int, int]] = {}
+    valid_by_fid_sfx: dict[tuple[int, str], tuple[int, int]] = {}
+    valid_by_suffix: dict[str, tuple[int, int]] = {}
+
+    for _ in range(cnt):
+        fid = read_u32(idx_data, p)
+        p += 4
+        ez = idx_data.find(b"\x00", p)
+        raw_nm = idx_data[p:ez] if ez != -1 else idx_data[p:]
+        p = (ez + 1) if ez != -1 else len(idx_data)
+        off, sz = struct.unpack_from("<II", idx_data, p)
+        p += 8
+        up_nm = raw_nm.decode("ascii", errors="ignore").upper()
+        entries.append((fid, raw_nm, up_nm, off, sz))
+        real_len = _calc_real_img_len(img_buf, off) if fid != 0xFFFFFFFF else -1
+        if fid != 0xFFFFFFFF and real_len > 0 and real_len == sz:
+            valid_img_by_name[up_nm] = (fid, off, sz)
+            if len(up_nm) > 10 and up_nm[:6] in ("G000UU", "G001UU"):
+                sfx = up_nm[10:]
+                valid_by_fid_sfx[(fid, sfx)] = (off, sz)
+                valid_by_suffix.setdefault(sfx, (off, sz))
+
+    in_img_by_name: dict[str, tuple[int, int]] = {}
+    scan_p = 0
+    while scan_p + 1040 < len(img_buf):
+        blk_len = _calc_real_img_len(img_buf, scan_p)
+        if blk_len > 0:
+            ez = img_buf.find(b"\x00", scan_p + 1039)
+            in_nm = img_buf[scan_p + 1039 : ez].decode("ascii", errors="ignore").upper()
+            in_img_by_name[in_nm] = (scan_p, blk_len)
+            scan_p += blk_len
+            continue
+        scan_p += 1
+
+    repaired_cnt = 0
+    removed_cnt = 0
+    img_records = []
+    anim_entries = []
+
+    for fid, raw_nm, up_nm, off, sz in entries:
+        if fid == 0xFFFFFFFF:
+            anim_entries.append((raw_nm, up_nm, off, sz))
+            continue
+
+        real_len = _calc_real_img_len(img_buf, off)
+        if real_len > 0 and real_len == sz:
+            img_records.append((raw_nm, up_nm, struct.pack("<I", fid) + raw_nm + b"\x00" + struct.pack("<II", off, sz)))
+            continue
+
+        found_loc = in_img_by_name.get(up_nm)
+        if found_loc:
+            new_off, new_len = found_loc
+            img_records.append((raw_nm, up_nm, struct.pack("<I", fid) + raw_nm + b"\x00" + struct.pack("<II", new_off, new_len)))
+            repaired_cnt += 1
+            continue
+
+        donor_desc = None
+        if len(up_nm) > 10 and up_nm[:6] in ("G000UU", "G001UU"):
+            u_pref, sfx = up_nm[:10], up_nm[10:]
+            if (fid, sfx) in valid_by_fid_sfx:
+                d_off, d_sz = valid_by_fid_sfx[(fid, sfx)]
+                donor_desc = bytes(img_buf[d_off : d_off + d_sz])
+            if not donor_desc:
+                cur_d = base_map.get(u_pref, "")
+                seen_d = set()
+                while cur_d and cur_d not in seen_d:
+                    seen_d.add(cur_d)
+                    if (cur_d + sfx) in valid_img_by_name:
+                        _, d_off, d_sz = valid_img_by_name[cur_d + sfx]
+                        donor_desc = bytes(img_buf[d_off : d_off + d_sz])
+                        break
+                    cur_d = base_map.get(cur_d, "")
+            if not donor_desc and sfx in valid_by_suffix:
+                d_off, d_sz = valid_by_suffix[sfx]
+                donor_desc = bytes(img_buf[d_off : d_off + d_sz])
+
+        if donor_desc and len(donor_desc) > 1039:
+            ez = donor_desc.find(b"\x00", 1039)
+            if ez != -1 and ez - 1039 <= 60:
+                donor_desc = donor_desc[:1039] + raw_nm + b"\x00" + donor_desc[ez + 1:]
+            new_off = len(img_buf)
+            img_buf.extend(donor_desc)
+            img_records.append((raw_nm, up_nm, struct.pack("<I", fid) + raw_nm + b"\x00" + struct.pack("<II", new_off, len(donor_desc))))
+            repaired_cnt += 1
+        else:
+            removed_cnt += 1
+
+    valid_frame_names = {r[1] for r in img_records}
+    final_records = [(r[0], r[2]) for r in img_records]
+
+    for raw_nm, up_nm, off, sz in anim_entries:
+        u_pref = up_nm[:10] if len(up_nm) >= 10 and up_nm[:6] in ("G000UU", "G001UU") else ""
+        if off + 4 > len(anm_buf):
+            removed_cnt += 1
+            continue
+        fc = read_u32(anm_buf, off)
+        ap = off + 4
+        frames = []
+        changed_anm = False
+        broken_ref = False
+        for _ in range(fc):
+            fn, ap = read_cstring(anm_buf, ap)
+            fup = fn.upper()
+            if u_pref and len(fup) >= 10 and fup[:6] in ("G000UU", "G001UU") and not fup.startswith(u_pref):
+                cand = u_pref + fup[10:]
+                if cand in valid_frame_names:
+                    fn, fup, changed_anm = cand, cand, True
+            if fup not in valid_frame_names:
+                broken_ref = True
+            frames.append(fn)
+
+        if broken_ref:
+            removed_cnt += 1
+            continue
+
+        if changed_anm:
+            new_off = len(anm_buf)
+            anm_buf += struct.pack("<I", len(frames))
+            for f in frames:
+                anm_buf += f.encode("ascii") + b"\x00"
+            off, sz = new_off, len(anm_buf) - new_off
+            repaired_cnt += 1
+
+        final_records.append((raw_nm, struct.pack("<I", 0xFFFFFFFF) + raw_nm + b"\x00" + struct.pack("<II", off, sz)))
+
+    final_records.sort(key=itemgetter(0))
+    new_idx = bytearray(struct.pack("<I", len(final_records)))
+    for _, re_bytes in final_records:
+        new_idx += re_bytes
+
+    return bytes(new_idx), bytes(img_buf), bytes(anm_buf), repaired_cnt, removed_cnt
 
 
 def _scan_mqdb_records(filepath: Path):
@@ -142,7 +309,10 @@ def rebuild_archive_clean(filepath: Path) -> dict:
                     new_cat += struct.pack("<i", rid) + raw_name
                 off += 24
             overrides[REC_WDB_CAT_ID] = bytes(new_cat)
-            kept = [r for r in all_recs if r["is_not_deleted"] == 1]
+            kept = [
+                r for r in all_recs
+                if r["is_not_deleted"] == 1 and (r["id"] <= 10 or r["id"] in referenced_ids)
+            ]
 
         # 2. Графические и боевые архивы (.ff / .wdt) с каталогом ID = 2
         elif REC_FF_CAT_ID in active_by_id:
@@ -159,11 +329,32 @@ def rebuild_archive_clean(filepath: Path) -> dict:
                     files_by_name[fname] = fid
                 off += 260
 
-            # Атлас больших портретов Events.ff (-INDEX.OPT + -IMAGES.OPT) — сжимаем дескрипторы без потери кадров
             idx_opt_name = next((n for n in files_by_name if n.endswith("INDEX.OPT")), None)
             anims_opt_name = next((n for n in files_by_name if n.endswith("ANIMS.OPT")), None)
-            ev_idx_name = idx_opt_name if (idx_opt_name and not anims_opt_name) else None
             ev_img_name = next((n for n in files_by_name if n.endswith("IMAGES.OPT")), None)
+
+            # 2а. Анимационные архивы BatUnits.ff / ISOUnit.ff — авторемонт и сортировка IndexMap
+            if idx_opt_name and anims_opt_name and ev_img_name:
+                base_map = {}
+                gunits_p = filepath.parent.parent / "Globals" / "Gunits.dbf"
+                if gunits_p.exists():
+                    for r in load_dbf_data(str(gunits_p)):
+                        u = clean_id(r.get("UNIT_ID")).upper()
+                        b = clean_id(r.get("BASE_UNIT")).upper()
+                        if u and b and b != "G000000000":
+                            base_map[u] = b
+                raw_idx = _read_rec_bytes(f_in, active_by_id[files_by_name[idx_opt_name]])
+                raw_img = _read_rec_bytes(f_in, active_by_id[files_by_name[ev_img_name]])
+                raw_anm = _read_rec_bytes(f_in, active_by_id[files_by_name[anims_opt_name]])
+                new_idx, new_img, new_anm, rep_c, rem_c = _repair_anim_index_tables(raw_idx, raw_img, raw_anm, base_map)
+                overrides[files_by_name[idx_opt_name]] = new_idx
+                overrides[files_by_name[ev_img_name]] = new_img
+                overrides[files_by_name[anims_opt_name]] = new_anm
+                if rep_c or rem_c:
+                    print(f"[MQRC Rebuilder] {filepath.name}: IndexMap вылечен (восстановлено={rep_c}, очищено={rem_c})")
+
+            # 2б. Атлас больших портретов Events.ff (-INDEX.OPT + -IMAGES.OPT) — сжимаем дескрипторы без потери кадров
+            ev_idx_name = idx_opt_name if (idx_opt_name and not anims_opt_name) else None
             if ev_idx_name and ev_img_name:
                 idx_data = _read_rec_bytes(f_in, active_by_id[files_by_name[ev_idx_name]])
                 img_data = _read_rec_bytes(f_in, active_by_id[files_by_name[ev_img_name]])
@@ -212,7 +403,42 @@ def rebuild_archive_clean(filepath: Path) -> dict:
             for fname, fid in sorted(files_by_name.items(), key=itemgetter(0)):
                 fl_buf += pack_fixed_string(fname, 256) + struct.pack("<i", fid)
             overrides[REC_FF_CAT_ID] = bytes(fl_buf)
-            kept = [r for r in all_recs if r["is_not_deleted"] == 1]
+
+            live_ids = set(files_by_name.values())
+            if idx_opt_name and anims_opt_name and idx_opt_name in files_by_name:
+                cur_idx_bytes = overrides.get(files_by_name[idx_opt_name]) or _read_rec_bytes(f_in, active_by_id[files_by_name[idx_opt_name]])
+                c_i = read_u32(cur_idx_bytes, 0)
+                p_i = 4
+                for _ in range(c_i):
+                    f_id = read_i32(cur_idx_bytes, p_i)
+                    ez_i = cur_idx_bytes.find(b"\x00", p_i + 4)
+                    if ez_i == -1:
+                        break
+                    p_i = ez_i + 9
+                    if f_id != -1:
+                        live_ids.add(f_id)
+            elif ev_idx_name and ev_idx_name in files_by_name:
+                cur_ev_bytes = overrides.get(files_by_name[ev_idx_name]) or _read_rec_bytes(f_in, active_by_id[files_by_name[ev_idx_name]])
+                if len(cur_ev_bytes) >= 8:
+                    r_cnt, f_fid = struct.unpack_from("<II", cur_ev_bytes, 0)
+                    live_ids.add(f_fid)
+                    p_e = 8
+                    for i_e in range(r_cnt):
+                        ez_e = cur_ev_bytes.find(b"\x00", p_e)
+                        if ez_e == -1:
+                            break
+                        p_e = ez_e + 1
+                        if i_e < r_cnt - 1 and p_e + 12 <= len(cur_ev_bytes):
+                            _, _, c_fid = struct.unpack_from("<III", cur_ev_bytes, p_e)
+                            live_ids.add(c_fid)
+                            p_e += 12
+                        else:
+                            p_e += 8
+
+            kept = [
+                r for r in all_recs
+                if r["is_not_deleted"] == 1 and (r["id"] <= 10 or r["id"] in live_ids)
+            ]
         else:
             return {"ok": False, "file": filepath.name, "message": "Неизвестный формат каталога MQDB"}
 

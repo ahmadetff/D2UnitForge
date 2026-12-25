@@ -438,11 +438,12 @@ class GraphicsFfHandler(MqdbBase):
         # 1. Анимационные архивы (ISOUnit.ff, BatUnits.ff)
         idx_id = self._find_system_file("INDEX.OPT")
         anims_id = self._find_system_file("ANIMS.OPT")
+        imgs_id = self._find_system_file("IMAGES.OPT")
         if idx_id and anims_id:
             donor_fl = [(name, fid) for name, fid in self.files.items() if name.startswith(d_pref)]
             for name, fid in donor_fl:
                 self.files[t_pref + name[len(d_pref):]] = fid
-            return self._clone_anim_ff(d_pref, t_pref, idx_id, anims_id)
+            return self._clone_anim_ff(d_pref, t_pref, idx_id, anims_id, imgs_id)
 
         # 2. Атлас больших портретов (Events.ff: -INDEX.OPT + -IMAGES.OPT)
         ev_idx_id = self._find_system_file("INDEX.OPT")
@@ -453,11 +454,14 @@ class GraphicsFfHandler(MqdbBase):
         # 3. Обычные портреты (Faces.ff)
         return len(self._duplicate_file_records(d_pref, t_pref))
 
-    def _clone_anim_ff(self, d_pref: str, t_pref: str, idx_id: int, anims_id: int) -> int:
+    def _clone_anim_ff(self, d_pref: str, t_pref: str, idx_id: int, anims_id: int, imgs_id: int | None = None) -> int:
         idx_rec = self.active_records[idx_id]
         anims_rec = self.active_records[anims_id]
+        imgs_rec = self.active_records[imgs_id] if imgs_id else None
+
         idx_data = bytes(idx_rec['raw_block'][:idx_rec['size']])
         anims_buf = bytearray(anims_rec['raw_block'][:anims_rec['size']])
+        imgs_buf = bytearray(imgs_rec['raw_block'][:imgs_rec['size']]) if imgs_rec else bytearray()
 
         count = read_u32(idx_data, 0)
         records = []
@@ -468,29 +472,48 @@ class GraphicsFfHandler(MqdbBase):
             fid = read_u32(idx_data, p)
             p += 4
             name, p = read_cstring(idx_data, p)
-            anim_off, seq = struct.unpack_from('<II', idx_data, p)
+            data_off, data_len = struct.unpack_from('<II', idx_data, p)
             p += 8
             up_n = name.upper()
             if not up_n.startswith(t_pref):
                 records.append((up_n, bytes(idx_data[start:p])))
             if up_n.startswith(d_pref):
-                donor_items.append((t_pref + up_n[len(d_pref):], fid, anim_off, seq))
+                donor_items.append((t_pref + up_n[len(d_pref):], fid, data_off, data_len))
 
-        for new_name, fid, anim_off, seq in donor_items:
-            g_ptr = anim_off
-            g_count = read_u32(anims_buf, g_ptr)
-            g_ptr += 4
-            frames = []
-            for _ in range(g_count):
-                f_name, g_ptr = read_cstring(anims_buf, g_ptr)
-                frames.append(f_name)
+        for new_name, fid, data_off, data_len in donor_items:
+            if fid == 0xFFFFFFFF:
+                g_ptr = data_off
+                g_count = read_u32(anims_buf, g_ptr)
+                g_ptr += 4
+                frames = []
+                for _ in range(g_count):
+                    f_name, g_ptr = read_cstring(anims_buf, g_ptr)
+                    f_up = f_name.upper()
+                    if f_up.startswith(d_pref):
+                        f_name = t_pref + f_up[len(d_pref):]
+                    frames.append(f_name)
 
-            new_anim_off = len(anims_buf)
-            anims_buf += struct.pack('<I', len(frames))
-            for f in frames:
-                anims_buf += f.encode('ascii') + b'\x00'
+                new_off = len(anims_buf)
+                anims_buf += struct.pack('<I', len(frames))
+                for f in frames:
+                    anims_buf += f.encode('ascii') + b'\x00'
+                new_len = len(anims_buf) - new_off
+            else:
+                if not imgs_rec or data_off + data_len > len(imgs_buf):
+                    continue
+                desc_src = bytes(imgs_buf[data_off : data_off + data_len])
+                if len(desc_src) > 1039:
+                    end_z = desc_src.find(b'\x00', 1039)
+                    if end_z != -1 and end_z - 1039 <= 60:
+                        in_nm = desc_src[1039:end_z].decode('ascii', errors='ignore').upper()
+                        new_in_nm = (t_pref + in_nm[len(d_pref):]) if in_nm.startswith(d_pref) else new_name
+                        desc_src = desc_src[:1039] + new_in_nm.encode('ascii') + b'\x00' + desc_src[end_z + 1:]
 
-            raw_entry = struct.pack('<I', fid) + new_name.encode('ascii') + b'\x00' + struct.pack('<II', new_anim_off, seq)
+                new_off = len(imgs_buf)
+                imgs_buf.extend(desc_src)
+                new_len = len(desc_src)
+
+            raw_entry = struct.pack('<I', fid) + new_name.encode('ascii') + b'\x00' + struct.pack('<II', new_off, new_len)
             records.append((new_name, raw_entry))
 
         records.sort(key=itemgetter(0))
@@ -505,6 +528,12 @@ class GraphicsFfHandler(MqdbBase):
         anims_rec['raw_block'] = anims_buf
         anims_rec['size'] = len(anims_buf)
         anims_rec['real_size'] = len(anims_buf)
+
+        if imgs_rec is not None:
+            imgs_rec['raw_block'] = imgs_buf
+            imgs_rec['size'] = len(imgs_buf)
+            imgs_rec['real_size'] = len(imgs_buf)
+
         return len(donor_items)
  
 

@@ -89,6 +89,7 @@ TRACKED_GAME_FILES = [
     ("Interf", "Interf.dlg"),
     ("Sounds", "Battle.wdt"),
     ("Sounds", "Midgard.wdb"),
+    ("", "Discipl2.exe"),
 ]
 
 

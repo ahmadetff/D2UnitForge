@@ -1,23 +1,51 @@
 from parsers import clean_id
 
 
-def _parse_gold(val):
-    if isinstance(val, int):
-        return val
-    s = str(val or "").strip()
-    for part in s.split(":"):
-        if part.startswith("g") and part[1:].isdigit():
-            return int(part[1:])
-    return 0
+def _norm_val(val):
+    if val is None or val is False:
+        return None
+    if val is True:
+        return True
+    if isinstance(val, (int, float)):
+        return None if val == 0 else val
+    if isinstance(val, list):
+        return [_norm_val(x) for x in val]
+    if isinstance(val, dict):
+        return {str(k).upper(): _norm_val(v) for k, v in val.items()}
+    s = str(val).strip()
+    low = s.lower()
+    if low in ("", "none", "0", "g000000000", "x000000000"):
+        return None
+    if low == "t":
+        return True
+    if low == "f":
+        return None
+    if s.startswith("g") and ":" in s:
+        head = s.split(":", 1)[0][1:]
+        if head.isdigit():
+            num = int(head)
+            return None if num == 0 else num
+    if s.lstrip("-").isdigit():
+        num = int(s)
+        return None if num == 0 else num
+    return low
+
+
+def _dict_diff_keys(before_map, after_map, ignore_keys=()):
+    skip = {str(k).upper() for k in ignore_keys}
+    b_norm = {str(k).upper(): _norm_val(v) for k, v in (before_map or {}).items()}
+    a_norm = {str(k).upper(): _norm_val(v) for k, v in (after_map or {}).items()}
+    return [k for k, new_v in a_norm.items() if k not in skip and b_norm.get(key := k) != new_v]
+
+
+def _dict_changed(before_map, after_map, ignore_keys=()):
+    return bool(_dict_diff_keys(before_map, after_map, ignore_keys=ignore_keys))
 
 
 def build_overwrite_diff_plan(
     dbf_dir, src_uid, src_row, payload, cached_unit, txt_by_id, gattacks_rows, gunits_rows, resolve_donors_fn=None
 ):
-    """
-    Глобальный анализатор изменений для режима mode == 'overwrite'.
-    Определяет, какие именно таблицы DBF и медиа-архивы реально затронуты правкой.
-    """
+    """Универсальный детектор изменений для mode == 'overwrite' без хардкода имён колонок."""
     plan = {
         "has_any_change": False,
         "need_tglobal": False,
@@ -29,6 +57,8 @@ def build_overwrite_diff_plan(
         "changed_media": {},
         "reasons": [],
     }
+    raw_before = dict(src_row or {})
+    raw_before.update((cached_unit or {}).get("raw_dbf") or {})
 
     new_name = str(payload.get("name", "")).strip()
     new_desc = str(payload.get("desc", "")).strip()
@@ -61,83 +91,23 @@ def build_overwrite_diff_plan(
             plan["reasons"].append(f"Новая атака #{idx + 1}")
             continue
 
-        old_aname = txt_by_id.get(clean_id(db_a.get("NAME_TXT")).lower(), "")
-        new_aname = str(a_edit.get("name") or "").strip()
-        if new_aname and new_aname != old_aname:
+        cached_atks = (cached_unit or {}).get("attacks") or []
+        old_atk = dict(db_a)
+        if idx < len(cached_atks) and isinstance(cached_atks[idx], dict):
+            old_atk.update(cached_atks[idx])
+
+        atk_skip = ("alt_attack_data", "initiative", "reach_id") if idx == 1 else ("alt_attack_data",)
+        if _dict_changed(old_atk, a_edit, ignore_keys=atk_skip):
             plan["need_gattacks"] = True
-            plan["need_tglobal"] = True
-            plan["reasons"].append(f"Имя атаки #{idx + 1}")
-
-        is_heal = (a_edit.get("val_label") == "Лечение")
-        new_val = int(a_edit.get("val_num") or 0)
-        old_val = int(db_a.get("QTY_HEAL") or 0) if is_heal else int(db_a.get("QTY_DAM") or 0)
-        old_is_heal = int(db_a.get("QTY_HEAL") or 0) > 0
-
-        init_src = attacks_in[0] if (idx == 1 and isinstance(attacks_in[0], dict)) else a_edit
-        rch_src = attacks_in[0] if (idx == 1 and isinstance(attacks_in[0], dict)) else a_edit
-
-        checks = [
-            (int(a_edit.get("power_num") if a_edit.get("power_num") is not None else (db_a.get("POWER") or 80)), int(db_a.get("POWER") or 80)),
-            (new_val, old_val),
-            (bool(is_heal), bool(old_is_heal)),
-            (int(init_src.get("initiative") if init_src.get("initiative") is not None else (db_a.get("INITIATIVE") or 50)), int(db_a.get("INITIATIVE") or 50)),
-            (int(a_edit.get("source_id") if a_edit.get("source_id") is not None else (db_a.get("SOURCE") or 0)), int(db_a.get("SOURCE") or 0)),
-            (int(rch_src.get("reach_id") if rch_src.get("reach_id") is not None else (db_a.get("REACH") or 3)), int(db_a.get("REACH") or 3)),
-        ]
-        if "atk_class" in a_edit and a_edit["atk_class"] is not None:
-            checks.append((int(a_edit["atk_class"]), int(db_a.get("CLASS") or 1)))
-        if "atk_level" in a_edit and a_edit["atk_level"] is not None:
-            cur_cls_chk = int(a_edit.get("atk_class") if a_edit.get("atk_class") is not None else (db_a.get("CLASS") or 1))
-            if cur_cls_chk != 11:
-                checks.append((int(a_edit["atk_level"]), int(db_a.get("LEVEL") or 1)))
-        if "infinite" in a_edit and a_edit["infinite"] is not None:
-            checks.append((bool(a_edit.get("infinite")), bool(db_a.get("INFINITE") in (True, "T", "t", 1))))
-        if "crit_hit" in a_edit and a_edit["crit_hit"] is not None:
-            checks.append((bool(a_edit.get("crit_hit")), bool(db_a.get("CRIT_HIT") in (True, "T", "t", 1))))
-        if idx == 0 and "alt_attack" in a_edit:
-            new_alt = str(a_edit.get("alt_attack") or "").strip().lower() or "g000000000"
-            old_alt = clean_id(db_a.get("ALT_ATTACK")).lower() or "g000000000"
-            checks.append((new_alt, old_alt))
-        for w_key, w_col in (("ward1", "WARD1"), ("ward2", "WARD2"), ("ward3", "WARD3"), ("ward4", "WARD4")):
-            if w_key in a_edit:
-                checks.append((
-                    str(a_edit.get(w_key) or "").strip().upper(),
-                    str(db_a.get(w_col) or "").strip().upper(),
-                ))
-
-        for ext_key, ext_col, def_v in (
-            ("crit_power", "CRIT_POWER", 0),
-            ("crit_dam", "CRIT_DAM", 0),
-            ("dam_ratio", "DAM_RATIO", 100),
-        ):
-            if ext_key in a_edit and a_edit[ext_key] is not None and ext_col in db_a:
-                checks.append((int(a_edit[ext_key]), int(db_a.get(ext_col) if db_a.get(ext_col) is not None else def_v)))
-
-        for ext_bkey, ext_bcol in (("dr_repeat", "DR_REPEAT"), ("dam_split", "DAM_SPLIT")):
-            if ext_bkey in a_edit and a_edit[ext_bkey] is not None and ext_bcol in db_a:
-                checks.append((bool(a_edit[ext_bkey]), bool(db_a.get(ext_bcol) in (True, "T", "t", 1))))
-
-        if idx == 0 and isinstance(a_edit.get("alt_attack_data"), dict):
-            old_alt_d = ((cached_unit or {}).get("attacks") or [{}])[0].get("alt_attack_data") or {}
-            new_alt_d = a_edit["alt_attack_data"]
-            for ak in ("name", "val_label", "val_num", "power_num", "source_id", "reach_id", "atk_class", "atk_level", "infinite", "crit_hit", "ward1", "ward2", "ward3", "ward4", "crit_power", "crit_dam", "dam_ratio", "dr_repeat", "dam_split", "transf_units"):
-                if ak in new_alt_d and new_alt_d[ak] != old_alt_d.get(ak):
-                    plan["need_gattacks"] = True
-                    plan["need_tglobal"] = True
-                    plan["reasons"].append("Альтернативная атака")
-                    break
-
-        if "transf_units" in a_edit:
-            old_tr = ((cached_unit or {}).get("attacks") or [{}])[idx].get("transf_units") if idx < len((cached_unit or {}).get("attacks") or []) else []
-            new_tr = [str(u).strip().upper() for u in (a_edit.get("transf_units") or []) if str(u).strip()]
-            old_tr_up = [str(u).strip().upper() for u in (old_tr or []) if str(u).strip()]
-            if new_tr != old_tr_up:
-                plan["need_gattacks"] = True
-                plan["reasons"].append(f"Призыв/превращение #{idx + 1}")
-
-        if any(a != b for a, b in checks):
-            plan["need_gattacks"] = True
+            if _norm_val(a_edit.get("name")) != _norm_val(old_atk.get("name")):
+                plan["need_tglobal"] = True
             plan["reasons"].append(f"Параметры атаки #{idx + 1}")
+
+        if isinstance(a_edit.get("alt_attack_data"), dict):
+            if _dict_changed(old_atk.get("alt_attack_data") or {}, a_edit["alt_attack_data"]):
+                plan["need_gattacks"] = True
+                plan["need_tglobal"] = True
+                plan["reasons"].append("Альтернативная атака")
 
     if new_aids != old_aids or plan["need_gattacks"]:
         plan["need_gunits"] = True
@@ -163,33 +133,18 @@ def build_overwrite_diff_plan(
         if "scout" in leader_in and leader_in["scout"] is not None:
             unit_checks.append((int(leader_in["scout"]), int(src_row.get("SCOUT") or 0)))
 
-    if adv_dbf:
-        if adv_dbf.get("RACE_ID"):
-            unit_checks.append((str(adv_dbf["RACE_ID"]).strip().lower(), clean_id(src_row.get("RACE_ID")).lower()))
-        for ic in ("UNIT_CAT", "BRANCH", "SUBRACE", "DEATH_ANIM", "REGEN", "XP_KILLED"):
-            if ic in adv_dbf and adv_dbf[ic] is not None:
-                unit_checks.append((int(adv_dbf[ic]), int(src_row.get(ic) or 0)))
-        if "DYN_UPG_LV" in adv_dbf and adv_dbf["DYN_UPG_LV"] is not None:
-            unit_checks.append((int(adv_dbf["DYN_UPG_LV"]), int(src_row.get("DYN_UPG_LV") or 10)))
-        for bc in ("SIZE_SMALL", "ATCK_TWICE", "WATER_ONLY"):
-            if bc in adv_dbf and adv_dbf[bc] is not None:
-                unit_checks.append((bool(adv_dbf[bc]), bool(src_row.get(bc) in (True, "T", "t", 1))))
-        for c_col, g_key in [("ENROLL_C", "ENROLL_GOLD"), ("REVIVE_C", "REVIVE_GOLD"), ("HEAL_C", "HEAL_GOLD"), ("TRAINING_C", "TRAIN_GOLD")]:
-            if g_key in adv_dbf and adv_dbf[g_key] is not None:
-                unit_checks.append((int(adv_dbf[g_key]), _parse_gold(src_row.get(c_col))))
-        if adv_dbf.get("cda_manual"):
-            plan["need_gunits"] = True
-            plan["reasons"].append("Ручной прирост уровня (CDA)")
-        else:
-            for dc in ("DYN_UPG1", "DYN_UPG2"):
-                if dc in adv_dbf:
-                    nv = str(adv_dbf.get(dc) or "").strip().lower() or "g000000000"
-                    ov = clean_id(src_row.get(dc)).lower() or "g000000000"
-                    unit_checks.append((nv, ov))
-
-    if any(a != b for a, b in unit_checks):
+    if adv_dbf.get("cda_manual"):
         plan["need_gunits"] = True
-        plan["reasons"].append("Характеристики в Gunits.dbf")
+        plan["reasons"].append("Ручной прирост уровня (CDA)")
+
+    adv_skip = ["CAN_FLY", "CDA_MANUAL", "CDA_CUSTOM"]
+    if not adv_dbf.get("cda_manual"):
+        adv_skip.extend(["CDA1", "CDA2"])
+    diff_keys = _dict_diff_keys(raw_before, adv_dbf, ignore_keys=adv_skip)
+    if any(_norm_val(a) != _norm_val(b) for a, b in unit_checks) or diff_keys:
+        plan["need_gunits"] = True
+        detail = f" ({', '.join(diff_keys)})" if diff_keys else " (базовые поля)"
+        plan["reasons"].append(f"Характеристики в Gunits.dbf{detail}")
 
     # Проверка иммунитетов (Gimmu / GimmuC)
     immu_map_in = payload.get("immu_map") or {}

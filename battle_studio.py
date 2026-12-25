@@ -134,11 +134,24 @@ def _prepare_rendered_3d_shadow(
     clamp_cw: int = 800,
     clamp_ch: int = 600,
 ) -> tuple[Image.Image, int, int, int, int]:
-    """Обрабатывает готовую 3D-проекцию тени из Three.js с чётким контуром без пикселизации."""
+    """Обрабатывает готовую 3D-проекцию или пользовательский 2D-кадр тени (прозрачный или на фоне #FF00FF)."""
     b64 = raw_b64_url.split(",", 1)[1] if "," in raw_b64_url else raw_b64_url
     im = Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGBA")
+    # Если пользовательская тень на маджентовом фоне (#FF00FF) или зелёном хромакее — превращаем фон в прозрачность
+    px = im.load()
+    iw, ih = im.size
+    has_key_bg = any(
+        (px[x, y][0] > 230 and px[x, y][2] > 230 and px[x, y][1] < 30)
+        for y in (0, ih - 1) for x in range(0, iw, max(1, iw // 16))
+    )
+    if has_key_bg:
+        for y in range(ih):
+            for x in range(iw):
+                r, g, b, a = px[x, y]
+                if (r > 230 and b > 230 and g < 30) or a < 64:
+                    px[x, y] = (0, 0, 0, 0)
     raw_alpha = im.getchannel("A")
-    bbox = raw_alpha.point(lambda v: 255 if v >= 96 else 0).getbbox()
+    bbox = raw_alpha.point(lambda v: 255 if v >= 64 else 0).getbbox()
     if not bbox:
         empty = Image.new("RGBA", (4, 4), (0, 0, 0, 0))
         return empty, 4, 4, max(0, offset_dx), max(0, offset_dy)
@@ -414,7 +427,7 @@ def inject_full_unit_anims_to_batunits(
                 shadow_frame_names.append(sh_name)
                 if local_i < len(raw_sh_urls) and raw_sh_urls[local_i]:
                     sh_rgba, sw, sh_h, sdx, sdy = _prepare_rendered_3d_shadow(
-                        raw_sh_urls[local_i], scale=1.0, offset_dx=0, offset_dy=0, clamp_cw=800, clamp_ch=600
+                        raw_sh_urls[local_i], scale=1.0, offset_dx=shadow_off_x, offset_dy=shadow_off_y, clamp_cw=800, clamp_ch=600
                     )
                 else:
                     sh_rgba, sw, sh_h, sdx, sdy = build_shadow_frame(
@@ -461,8 +474,8 @@ def inject_full_unit_anims_to_batunits(
                     struct.pack("<I", s_fid) + sh_name.encode("ascii") + b"\x00" + struct.pack("<II", s_off, len(s_block))
                 ))
 
-            if sc == "STIL" and len(frame_names) >= 3:
-                # Пинг-понг цикл (0..N-1..1) только для плавного дыхания в стойке (STIL)
+            if not keep_raw_pos and sc == "STIL" and len(frame_names) >= 3:
+                # Пинг-понг цикл (0..N-1..1) только для 3D-рендера стойки (STIL), для 2D GIF не применяется
                 seq_body_names = frame_names + frame_names[-2:0:-1]
                 seq_sh_names = shadow_frame_names + shadow_frame_names[-2:0:-1]
             else:
@@ -957,95 +970,37 @@ def transfer_attack_effect_in_batunits(
                     if cw_f > max_single_w:
                         max_single_w = cw_f
 
-                max_row_w = max(512, max_single_w)
-                if max_row_w > 1024:
-                    max_row_w = 1024
+                max_row_w = min(1024, max(512, max_single_w))
+                max_sheet_h = 1024
 
+                # Разбиваем кадры на листы строго <= 1024x1024 (как в эталоне D2: <SEQ>.PNG, <SEQ>_1.PNG...)
+                pages = []
                 cur_x = 0
                 cur_y = 0
                 row_h = 0
-                atlas_w = 4
-                placements = []
+                page_w = 4
+                page_items = []
                 for bx0, by0, cw_f, ch_f, c_im in cropped_list:
                     if cur_x > 0 and cur_x + cw_f > max_row_w:
                         cur_x = 0
                         cur_y += row_h
                         row_h = 0
-                    placements.append((bx0, by0, cur_x, cur_y, cw_f, ch_f, c_im))
+                    if page_items and cur_y + max(row_h, ch_f) > max_sheet_h:
+                        pages.append((page_w, max(4, cur_y + row_h), page_items))
+                        cur_x = 0
+                        cur_y = 0
+                        row_h = 0
+                        page_w = 4
+                        page_items = []
+                    page_items.append((bx0, by0, cur_x, cur_y, cw_f, ch_f, c_im))
                     cur_x += cw_f
-                    if cur_x > atlas_w:
-                        atlas_w = cur_x
+                    if cur_x > page_w:
+                        page_w = cur_x
                     if ch_f > row_h:
                         row_h = ch_f
+                if page_items:
+                    pages.append((page_w, max(4, cur_y + row_h), page_items))
 
-                atlas_h = max(4, cur_y + row_h)
-                sheet = Image.new("RGB", (atlas_w, atlas_h), (0, 0, 0))
-                for bx0, by0, sx0, sy0, cw_f, ch_f, c_im in placements:
-                    sheet.paste(c_im, (sx0, sy0))
-
-                master_q = sheet.quantize(colors=255, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
-                q_pal = master_q.getpalette() or ([0] * 768)
-                pal_rgb = [0, 0, 0] + q_pal[:255 * 3]
-                if len(pal_rgb) < 768:
-                    pal_rgb.extend([0] * (768 - len(pal_rgb)))
-                if need_recolor:
-                    for idx_p in range(1, 256):
-                        nr, ng, nb = _shift_rgb_color(pal_rgb[idx_p * 3], pal_rgb[idx_p * 3 + 1], pal_rgb[idx_p * 3 + 2], h_shift, s_mult)
-                        pal_rgb[idx_p * 3 : idx_p * 3 + 3] = [nr, ng, nb]
-
-                own_pal_rgba = bytearray(1024)
-                own_pal_rgba[0:4] = b"\x00\x00\x00\x77"
-                palette_entries = []
-                for ic in range(1, 256):
-                    rc, gc_v, bc = pal_rgb[ic * 3 : ic * 3 + 3]
-                    own_pal_rgba[ic * 4 : ic * 4 + 4] = bytes([rc, gc_v, bc, 0x77])
-                    palette_entries.append((ic, rc, gc_v, bc))
-                base_pal = bytes(own_pal_rgba)
-
-                rgb_cache = {}
-                def _map_rgb_eff(r: int, g: int, b: int) -> int:
-                    k = (r >> 1, g >> 1, b >> 1)
-                    res = rgb_cache.get(k)
-                    if res is not None:
-                        return res
-                    bi, bd = 1, 10**9
-                    for ip, pr, pg, pb in palette_entries:
-                        d = (r - pr) ** 2 + (g - pg) ** 2 + (b - pb) ** 2
-                        if d < bd:
-                            bd, bi = d, ip
-                            if d == 0:
-                                break
-                    rgb_cache[k] = bi
-                    return bi
-
-                atlas_w, atlas_h = sheet.size
-                s_px = sheet.load()
-                out_p = Image.new("P", (atlas_w, atlas_h), 0)
-                out_p.putpalette(pal_rgb)
-                opx = out_p.load()
-                for yy in range(atlas_h):
-                    for xx in range(atlas_w):
-                        r, g, b = s_px[xx, yy]
-                        if r > 8 or g > 8 or b > 8:
-                            opx[xx, yy] = _map_rgb_eff(r, g, b)
-
-                png_buf = io.BytesIO()
-                out_p.save(png_buf, format="PNG")
-                raw_png = png_buf.getvalue()
-
-                max_rec_id += 1
-                use_fid = max_rec_id
-                new_rec = {
-                    "unk1": 0, "id": use_fid, "size": len(raw_png),
-                    "real_size": len(raw_png), "is_not_deleted": 1, "magic": 0,
-                    "raw_block": bytearray(raw_png),
-                }
-                ff.record_list.append(new_rec)
-                ff.active_records[use_fid] = new_rec
-                ff.all_records[use_fid] = new_rec
-
-                # Имена кадров в BatUnits.ff ОБЯЗАНЫ быть длиной ровно 13 символов (G000UU0001 + 1 буква + 2 цифры),
-                # иначе движок Disciples II обрезает 14-й символ и не находит кадр в INDEX.OPT!
                 eff_letters = "EFGHIJKLMNOPQRSTUVWXYZ"
                 eff_tag = "E"
                 for ch_cand in eff_letters:
@@ -1053,32 +1008,98 @@ def transfer_attack_effect_in_batunits(
                         eff_tag = ch_cand
                         break
 
-                # Движок D2 ищет атлас эффекта в архиве строго по имени <SEQ_NAME>.PNG и флагу заголовка \x00\x2c\x01
-                atlas_png_name = f"{new_sname.upper()}.PNG"
-                ff.files[atlas_png_name] = use_fid
+                new_seq_block = bytearray(struct.pack("<I", len(cropped_list)))
+                global_f_idx = 0
 
-                # Формируем единый заголовок IMAGES.OPT со всеми подкадрами (1-в-1 как у родных эффектов BatUnits.ff)
-                blk = bytearray(b"\x00\x2c\x01" + struct.pack("<II", atlas_w, atlas_h) + base_pal)
-                blk += struct.pack("<I", len(placements))
-                sub_names_created = []
-                new_seq_block = bytearray(struct.pack("<I", len(placements)))
+                for page_idx, (atlas_w, atlas_h, placements) in enumerate(pages):
+                    sheet = Image.new("RGB", (atlas_w, atlas_h), (0, 0, 0))
+                    for bx0, by0, sx0, sy0, cw_f, ch_f, c_im in placements:
+                        sheet.paste(c_im, (sx0, sy0))
 
-                for f_i, (bx0, by0, sx0, sy0, cw_f, ch_f, _) in enumerate(placements):
-                    sub_nm = f"{t_uid}{eff_tag}{f_i:02d}"
-                    sub_names_created.append(sub_nm)
-                    kept_names_set.add(sub_nm)
-                    blk += sub_nm.encode("ascii") + b"\x00"
-                    blk += struct.pack("<III", 1, 800, 600)
-                    blk += struct.pack("<6I", bx0, by0, sx0, sy0, cw_f, ch_f)
-                    new_seq_block += sub_nm.encode("ascii") + b"\x00"
+                    master_q = sheet.quantize(colors=255, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
+                    q_pal = master_q.getpalette() or ([0] * 768)
+                    pal_rgb = [0, 0, 0] + q_pal[:255 * 3]
+                    if len(pal_rgb) < 768:
+                        pal_rgb.extend([0] * (768 - len(pal_rgb)))
+                    if need_recolor:
+                        for idx_p in range(1, 256):
+                            nr, ng, nb = _shift_rgb_color(pal_rgb[idx_p * 3], pal_rgb[idx_p * 3 + 1], pal_rgb[idx_p * 3 + 2], h_shift, s_mult)
+                            pal_rgb[idx_p * 3 : idx_p * 3 + 3] = [nr, ng, nb]
 
-                new_off = len(img_buf)
-                img_buf += blk
-                for sub_nm in sub_names_created:
-                    kept_records.append((
-                        sub_nm,
-                        struct.pack("<I", use_fid) + sub_nm.encode("ascii") + b"\x00" + struct.pack("<II", new_off, len(blk))
-                    ))
+                    own_pal_rgba = bytearray(1024)
+                    own_pal_rgba[0:4] = b"\x00\x00\x00\x77"
+                    palette_entries = []
+                    for ic in range(1, 256):
+                        rc, gc_v, bc = pal_rgb[ic * 3 : ic * 3 + 3]
+                        own_pal_rgba[ic * 4 : ic * 4 + 4] = bytes([rc, gc_v, bc, 0x77])
+                        palette_entries.append((ic, rc, gc_v, bc))
+                    base_pal = bytes(own_pal_rgba)
+
+                    rgb_cache = {}
+                    def _map_rgb_eff(r: int, g: int, b: int) -> int:
+                        k = (r >> 1, g >> 1, b >> 1)
+                        res = rgb_cache.get(k)
+                        if res is not None:
+                            return res
+                        bi, bd = 1, 10**9
+                        for ip, pr, pg, pb in palette_entries:
+                            d = (r - pr) ** 2 + (g - pg) ** 2 + (b - pb) ** 2
+                            if d < bd:
+                                bd, bi = d, ip
+                                if d == 0:
+                                    break
+                        rgb_cache[k] = bi
+                        return bi
+
+                    s_px = sheet.load()
+                    out_p = Image.new("P", (atlas_w, atlas_h), 0)
+                    out_p.putpalette(pal_rgb)
+                    opx = out_p.load()
+                    for yy in range(atlas_h):
+                        for xx in range(atlas_w):
+                            r, g, b = s_px[xx, yy]
+                            if r > 8 or g > 8 or b > 8:
+                                opx[xx, yy] = _map_rgb_eff(r, g, b)
+
+                    png_buf = io.BytesIO()
+                    out_p.save(png_buf, format="PNG")
+                    raw_png = png_buf.getvalue()
+
+                    max_rec_id += 1
+                    use_fid = max_rec_id
+                    new_rec = {
+                        "unk1": 0, "id": use_fid, "size": len(raw_png),
+                        "real_size": len(raw_png), "is_not_deleted": 1, "magic": 0,
+                        "raw_block": bytearray(raw_png),
+                    }
+                    ff.record_list.append(new_rec)
+                    ff.active_records[use_fid] = new_rec
+                    ff.all_records[use_fid] = new_rec
+
+                    atlas_png_name = f"{new_sname.upper()}.PNG" if page_idx == 0 else f"{new_sname.upper()}_{page_idx}.PNG"
+                    ff.files[atlas_png_name] = use_fid
+
+                    blk = bytearray(b"\x00\x2c\x01" + struct.pack("<II", atlas_w, atlas_h) + base_pal)
+                    blk += struct.pack("<I", len(placements))
+                    sub_names_created = []
+
+                    for bx0, by0, sx0, sy0, cw_f, ch_f, _ in placements:
+                        sub_nm = f"{t_uid}{eff_tag}{global_f_idx:02d}"
+                        global_f_idx += 1
+                        sub_names_created.append(sub_nm)
+                        kept_names_set.add(sub_nm)
+                        blk += sub_nm.encode("ascii") + b"\x00"
+                        blk += struct.pack("<III", 1, 800, 600)
+                        blk += struct.pack("<6I", bx0, by0, sx0, sy0, cw_f, ch_f)
+                        new_seq_block += sub_nm.encode("ascii") + b"\x00"
+
+                    new_off = len(img_buf)
+                    img_buf += blk
+                    for sub_nm in sub_names_created:
+                        kept_records.append((
+                            sub_nm,
+                            struct.pack("<I", use_fid) + sub_nm.encode("ascii") + b"\x00" + struct.pack("<II", new_off, len(blk))
+                        ))
 
                 new_soff = len(anims_buf)
                 anims_buf += new_seq_block
@@ -1211,6 +1232,431 @@ def transfer_attack_effect_in_batunits(
 
     src_label = f"от {d_uid}" if d_uid else "из загруженных файлов"
     return f"Перенесены эффекты {src_label} в {t_uid}: {', '.join(copied_names)}"
+
+
+def _render_iso_effect_layer(seq_name_up: str, i_img: bytes, i_anm: bytes, iff: cue.GraphicsFfHandler, iso_seqs: dict, iso_frames_meta: dict) -> list[Image.Image]:
+    """Извлекает кадры слоя эффекта глобальной карты (STO20..7 / MOV20..7) из IsoUnit.ff."""
+    seq_off = iso_seqs.get(seq_name_up)
+    if seq_off is None or seq_off + 4 > len(i_anm):
+        return []
+    fc = cue.read_u32(i_anm, seq_off)
+    sp = seq_off + 4
+    f_names = []
+    for _ in range(fc):
+        fn_s, sp = cue.read_cstring(i_anm, sp)
+        f_names.append(fn_s.upper())
+
+    atlases: dict[int, Image.Image] = {}
+    out_frames: list[Image.Image] = []
+    for fn_up in f_names:
+        meta = iso_frames_meta.get(fn_up)
+        if not meta:
+            continue
+        f_id, f_off = meta
+        if f_id not in iff.active_records:
+            continue
+        if f_id not in atlases:
+            raw_p = bytes(iff.active_records[f_id]["raw_block"][:iff.active_records[f_id]["size"]])
+            im_a = Image.open(io.BytesIO(raw_p)).convert("RGBA")
+            apx = im_a.load()
+            for yy in range(im_a.height):
+                for xx in range(im_a.width):
+                    r, g, b, a = apx[xx, yy]
+                    mx = max(r, g, b)
+                    if a == 0 or (r > 230 and b > 230 and g < 30) or mx < 10:
+                        apx[xx, yy] = (0, 0, 0, 0)
+                    else:
+                        apx[xx, yy] = (r, g, b, min(255, mx))
+            atlases[f_id] = im_a
+        atlas = atlases[f_id]
+
+        ptr = f_off + 1035
+        if ptr + 4 > len(i_img):
+            continue
+        sub_cnt = struct.unpack_from("<I", i_img, ptr)[0]
+        ptr += 4
+        for s_i in range(sub_cnt):
+            sub_nm, ptr = cue.read_cstring(i_img, ptr)
+            pcnt, cw_f, ch_f = struct.unpack_from("<3I", i_img, ptr)
+            ptr += 12
+            if sub_nm.upper() == fn_up or s_i == 0:
+                canv = Image.new("RGBA", (max(1, cw_f, 360), max(1, ch_f, 360)), (0, 0, 0, 0))
+                for _ in range(pcnt):
+                    dx, dy, sx, sy, pw, ph = struct.unpack_from("<6I", i_img, ptr)
+                    ptr += 24
+                    canv.paste(atlas.crop((sx, sy, sx + pw, sy + ph)), (dx, dy))
+                if sub_nm.upper() == fn_up:
+                    out_frames.append(canv)
+                    break
+            else:
+                ptr += pcnt * 24
+    return out_frames
+
+
+def scan_iso_donor_effects(d_uid: str) -> list[dict]:
+    """Сканирует слои эффектов глобальной карты (STO20..7, MOV20..7) у донора в IsoUnit.ff."""
+    iso_ff_path = _get_isounit_ff()
+    if not (iso_ff_path and os.path.exists(iso_ff_path) and d_uid):
+        return []
+    iff = cue.GraphicsFfHandler(Path(iso_ff_path))
+    i_idx = bytes(iff.active_records[iff._find_system_file("INDEX.OPT")]["raw_block"])
+    i_img = bytes(iff.active_records[iff._find_system_file("IMAGES.OPT")]["raw_block"])
+    i_anm = bytes(iff.active_records[iff._find_system_file("ANIMS.OPT")]["raw_block"])
+
+    iso_seqs, iso_frames_meta = {}, {}
+    pi = 4
+    for _ in range(cue.read_u32(i_idx, 0)):
+        fid_i = cue.read_u32(i_idx, pi)
+        nm_i, pi = cue.read_cstring(i_idx, pi + 4)
+        off_i, _ = struct.unpack_from("<II", i_idx, pi)
+        pi += 8
+        up_i = nm_i.upper()
+        if fid_i == 0xFFFFFFFF:
+            iso_seqs[up_i] = off_i
+        else:
+            iso_frames_meta[up_i] = (fid_i, off_i)
+
+    layers = []
+    for up_seq, off_seq in sorted(iso_seqs.items()):
+        if not up_seq.startswith(d_uid):
+            continue
+        tail = up_seq[len(d_uid):]
+        if not (len(tail) == 5 and tail[:3] in ("STO", "MOV") and tail[3].isdigit() and int(tail[3]) >= 2 and tail[4] in "01234567"):
+            continue
+        f_cnt = cue.read_u32(i_anm, off_seq) if off_seq + 4 <= len(i_anm) else 0
+        layer_frames = _render_iso_effect_layer(up_seq, i_img, i_anm, iff, iso_seqs, iso_frames_meta)
+        data_url = ""
+        if layer_frames:
+            out_buf = io.BytesIO()
+            if len(layer_frames) > 1:
+                _save_webp_safe(layer_frames, out_buf, duration=95)
+                data_url = "data:image/webp;base64," + base64.b64encode(out_buf.getvalue()).decode("ascii")
+            else:
+                layer_frames[0].save(out_buf, format="PNG")
+                data_url = "data:image/png;base64," + base64.b64encode(out_buf.getvalue()).decode("ascii")
+        layers.append({"seq_name": up_seq, "suffix": tail, "side": tail[4], "frames": f_cnt, "data_url": data_url})
+    return layers
+
+
+def transfer_iso_effect_in_isounit(
+    target_uid: str,
+    donor_uid: str,
+    selected_layers: list | None = None,
+    hue_deg: int = 0,
+    sat_pct: int = 100,
+) -> str:
+    """Переносит или вшивает слои эффектов глобальной карты (STO20..7, MOV20..7) в IsoUnit.ff."""
+    iso_ff_path = _get_isounit_ff()
+    if not iso_ff_path or not os.path.exists(iso_ff_path):
+        raise RuntimeError("Не найден IsoUnit.ff.")
+
+    t_uid, d_uid = target_uid.strip().upper(), donor_uid.strip().upper()
+    root_cfg.make_snapshot(f"BattleStudio ГК Эффект: {d_uid or 'FILE'} -> {t_uid}", "Эффекты ГК (IsoUnit.ff)", only_files=["Imgs/IsoUnit.ff"])
+
+    import gc
+    gc.collect()
+    iso_path = Path(iso_ff_path)
+    iff = cue.GraphicsFfHandler(iso_path)
+    idx_rec = iff.active_records[iff._find_system_file("INDEX.OPT")]
+    img_rec = iff.active_records[iff._find_system_file("IMAGES.OPT")]
+    anims_rec = iff.active_records[iff._find_system_file("ANIMS.OPT")]
+
+    idx_data = bytes(idx_rec["raw_block"][:idx_rec["size"]])
+    img_buf = bytearray(img_rec["raw_block"][:img_rec["size"]])
+    anims_buf = bytearray(anims_rec["raw_block"][:anims_rec["size"]])
+
+    def _is_iso_eff_seq(uid_pref: str, seq_up: str) -> bool:
+        tail = seq_up[len(uid_pref):] if seq_up.startswith(uid_pref) else ""
+        return len(tail) == 5 and tail[:3] in ("STO", "MOV") and tail[3].isdigit() and int(tail[3]) >= 2 and tail[4] in "01234567"
+
+    def _read_seq_frames(seq_off: int, seq_len: int) -> list[str]:
+        if seq_off + 4 > len(anims_buf):
+            return []
+        sb = bytes(anims_buf[seq_off : seq_off + seq_len])
+        sp_loc, out_f = 4, []
+        for _ in range(cue.read_u32(sb, 0)):
+            fn_l, sp_loc = cue.read_cstring(sb, sp_loc)
+            out_f.append(fn_l.upper())
+        return out_f
+
+    raw_idx_entries, all_img_entries, iso_seqs_off, iso_frames_meta, target_existing_seqs = [], {}, {}, {}, {}
+    p = 4
+    for _ in range(cue.read_u32(idx_data, 0)):
+        start = p
+        fid = cue.read_u32(idx_data, p)
+        name, p = cue.read_cstring(idx_data, p + 4)
+        off, length = struct.unpack_from("<II", idx_data, p)
+        p += 8
+        up = name.upper()
+        raw_idx_entries.append((fid, up, off, length, bytes(idx_data[start:p])))
+        if fid != 0xFFFFFFFF:
+            all_img_entries[up] = (fid, off, length)
+            iso_frames_meta[up] = (fid, off)
+        else:
+            iso_seqs_off[up] = off
+            if _is_iso_eff_seq(t_uid, up):
+                target_existing_seqs[up] = (off, length)
+
+    if not d_uid and not selected_layers:
+        eff_seq_names = set(target_existing_seqs.keys())
+        orphan_f = {fn for sl in target_existing_seqs.values() for fn in _read_seq_frames(*sl)}
+        other_used_f = {fn for fid_i, up_i, off_i, len_i, _ in raw_idx_entries if fid_i == 0xFFFFFFFF and up_i not in eff_seq_names for fn in _read_seq_frames(off_i, len_i)}
+        drop_frames = {fn for fn in (orphan_f - other_used_f) if fn.startswith(t_uid) or len(fn) <= 3}
+        drop_fids = {all_img_entries[fn][0] for fn in drop_frames if fn in all_img_entries}
+        still_fids = {fid_i for fid_i, up_i, _, _, _ in raw_idx_entries if fid_i != 0xFFFFFFFF and up_i not in drop_frames}
+        for fn in list(iff.files.keys()):
+            if iff.files[fn] in (drop_fids - still_fids) or fn.upper()[:-4] in drop_frames:
+                del iff.files[fn]
+        kept = sorted([(up, rb) for _, up, _, _, rb in raw_idx_entries if up not in eff_seq_names and up not in drop_frames], key=lambda x: x[0])
+        new_idx = bytearray(struct.pack("<I", len(kept)))
+        for _, rb in kept:
+            new_idx += rb
+        idx_rec["raw_block"] = new_idx
+        idx_rec["size"] = idx_rec["real_size"] = len(new_idx)
+        iff.save(iso_path)
+        return f"Эффекты глобальной карты очищены для {t_uid}."
+
+    plan, planned_targets = [], set()
+    for c_idx, item in enumerate(selected_layers or []):
+        if not item.get("enabled", True):
+            continue
+        sfx = str(item.get("suffix") or "").strip().upper()
+        t_tail = str(item.get("target_suffix") or sfx).strip().upper()
+        if not t_tail or t_tail.startswith("FILE:"):
+            t_tail = "STO20"
+        new_sname = f"{t_uid}{t_tail}"
+        if new_sname not in planned_targets:
+            planned_targets.add(new_sname)
+            plan.append((c_idx, item, f"{d_uid}{sfx}", t_tail, new_sname))
+    if not plan:
+        raise RuntimeError("Не выбрано ни одного слоя эффекта ГК для вшивания.")
+
+    frames_in_replaced = {fn for t_seq_up in planned_targets if t_seq_up in target_existing_seqs for fn in _read_seq_frames(*target_existing_seqs[t_seq_up])}
+    frames_still_needed = {fn for fid_i, up_i, off_i, len_i, _ in raw_idx_entries if fid_i == 0xFFFFFFFF and up_i not in planned_targets for fn in _read_seq_frames(off_i, len_i)}
+    orphan_frames = {fn for fn in (frames_in_replaced - frames_still_needed) if fn.startswith(t_uid) or len(fn) <= 3}
+    orphan_fids = {all_img_entries[fn][0] for fn in orphan_frames if fn in all_img_entries}
+    still_used_fids = {fid_i for fid_i, up_i, _, _, _ in raw_idx_entries if fid_i != 0xFFFFFFFF and up_i not in orphan_frames}
+    for fn in list(iff.files.keys()):
+        if iff.files[fn] in (orphan_fids - still_used_fids) or fn.upper()[:-4] in orphan_frames:
+            del iff.files[fn]
+
+    kept_records = [(up, rb) for _, up, _, _, rb in raw_idx_entries if up not in planned_targets and up not in orphan_frames]
+    max_rec_id = max(iff.all_records.keys())
+    need_recolor = (hue_deg != 0 or sat_pct != 100)
+    h_shift, s_mult = (hue_deg % 360) / 360.0, max(0.0, sat_pct / 100.0)
+    kept_names_set = {r[0] for r in kept_records}
+    copied_names = []
+
+    for c_idx, item, old_sname, t_tail, new_sname in plan:
+        dx_shift, dy_shift = int(item.get("dx", 0) or 0), int(item.get("dy", 0) or 0)
+        scale_val, rot_deg = float(item.get("scale", 1.0) or 1.0), float(item.get("rot", 0.0) or 0.0)
+        keyframes_list = item.get("keyframes") if isinstance(item.get("keyframes"), list) else None
+        custom_b64 = str(item.get("custom_data_url") or "").strip()
+
+        if custom_b64:
+            pil_src = Image.open(io.BytesIO(base64.b64decode(custom_b64.split(",", 1)[1] if "," in custom_b64 else custom_b64)))
+            raw_layer_frames = []
+            for f_seq in ImageSequence.Iterator(pil_src):
+                fr_c = f_seq.convert("RGBA")
+                px_data = fr_c.load()
+                if not any(px_data[x, y][3] < 250 for y in range(0, fr_c.height, 4) for x in range(0, fr_c.width, 4)):
+                    for y in range(fr_c.height):
+                        for x in range(fr_c.width):
+                            r, g, b, a = px_data[x, y]
+                            if max(r, g, b) < 12 or (r > 230 and b > 230 and g < 30):
+                                px_data[x, y] = (0, 0, 0, 0)
+                raw_layer_frames.append(fr_c)
+        else:
+            raw_layer_frames = _render_iso_effect_layer(old_sname, bytes(img_buf), bytes(anims_buf), iff, iso_seqs_off, iso_frames_meta)
+        if not raw_layer_frames:
+            continue
+
+        n_eff = len(raw_layer_frames)
+        out_count = len(keyframes_list) if keyframes_list else n_eff
+        cropped_list = []
+        for out_i in range(out_count):
+            fr_rgba = raw_layer_frames[out_i % n_eff].convert("RGBA")
+            if fr_rgba.size != (360, 360):
+                b360 = Image.new("RGBA", (360, 360), (0, 0, 0, 0))
+                b360.paste(fr_rgba, ((360 - fr_rgba.width) // 2, (360 - fr_rgba.height) // 2))
+                fr_rgba = b360
+            kf = keyframes_list[out_i % len(keyframes_list)] if keyframes_list else None
+            cur_dx = int(kf.get("dx", 0)) if kf else dx_shift
+            cur_dy = int(kf.get("dy", 0)) if kf else dy_shift
+            cur_rot = float(kf.get("rot", 0.0) or 0.0) if kf else rot_deg
+            cur_sc = max(0.1, float(kf.get("scale", 1.0) or 1.0)) if kf else scale_val
+
+            nw, nh = max(1, int(round(360 * cur_sc))), max(1, int(round(360 * cur_sc)))
+            fr_rgb = Image.alpha_composite(Image.new("RGBA", (360, 360), (0, 0, 0, 255)), fr_rgba).convert("RGB")
+            if abs(cur_rot) > 1e-4:
+                fr_rgb = fr_rgb.rotate(-cur_rot, resample=Image.Resampling.BICUBIC, expand=False, center=(180, 180), fillcolor=(0, 0, 0))
+            resized_fr = fr_rgb if (nw == 360 and nh == 360) else fr_rgb.resize((nw, nh), Image.Resampling.LANCZOS)
+            canv_360 = Image.new("RGB", (360, 360), (0, 0, 0))
+            canv_360.paste(resized_fr, (180 - (nw // 2) + cur_dx, 180 - (nh // 2) + cur_dy))
+            bx0, by0, bx1, by1 = canv_360.getbbox() or (0, 0, 4, 4)
+            cropped_list.append((bx0, by0, max(1, bx1 - bx0), max(1, by1 - by0), canv_360.crop((bx0, by0, bx1, by1))))
+
+        pages, cur_x, cur_y, row_h, page_w, page_items = [], 0, 0, 0, 4, []
+        for bx0, by0, cw_f, ch_f, c_im in cropped_list:
+            if cur_x > 0 and cur_x + cw_f > 1024:
+                cur_x, cur_y, row_h = 0, cur_y + row_h, 0
+            if page_items and cur_y + max(row_h, ch_f) > 1024:
+                pages.append((page_w, max(4, cur_y + row_h), page_items))
+                cur_x, cur_y, row_h, page_w, page_items = 0, 0, 0, 4, []
+            page_items.append((bx0, by0, cur_x, cur_y, cw_f, ch_f, c_im))
+            cur_x += cw_f
+            page_w, row_h = max(page_w, cur_x), max(row_h, ch_f)
+        if page_items:
+            pages.append((page_w, max(4, cur_y + row_h), page_items))
+
+        _b36 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+        def _next_short_subname() -> str:
+            idx_num = len(kept_names_set)
+            while True:
+                c0 = _b36[idx_num % 37]
+                c1 = _b36[(idx_num // 37) % 37]
+                c2 = _b36[(idx_num // 1369) % 37]
+                cand = f"{c0}{c1}{c2}"
+                idx_num += 1
+                if cand not in kept_names_set:
+                    return cand
+
+        new_seq_block = bytearray(struct.pack("<I", len(cropped_list)))
+        for page_idx, (atlas_w, atlas_h, placements) in enumerate(pages):
+            sheet = Image.new("RGB", (atlas_w, atlas_h), (0, 0, 0))
+            for bx0, by0, sx0, sy0, cw_f, ch_f, c_im in placements:
+                sheet.paste(c_im, (sx0, sy0))
+            q_pal = sheet.quantize(colors=255, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE).getpalette() or ([0] * 768)
+            pal_rgb = ([0, 0, 0] + q_pal[:255 * 3] + [0] * 768)[:768]
+            if need_recolor:
+                for idx_p in range(1, 256):
+                    pal_rgb[idx_p * 3 : idx_p * 3 + 3] = list(_shift_rgb_color(pal_rgb[idx_p * 3], pal_rgb[idx_p * 3 + 1], pal_rgb[idx_p * 3 + 2], h_shift, s_mult))
+            own_pal_rgba = bytearray(b"\x00\x00\x00\x77")
+            palette_entries = []
+            for ic in range(1, 256):
+                rc, gc_v, bc = pal_rgb[ic * 3 : ic * 3 + 3]
+                own_pal_rgba += bytes([rc, gc_v, bc, 0x77])
+                palette_entries.append((ic, rc, gc_v, bc))
+            rgb_cache = {}
+            s_px = sheet.load()
+            out_p = Image.new("P", (atlas_w, atlas_h), 0)
+            out_p.putpalette(pal_rgb)
+            opx = out_p.load()
+            for yy in range(atlas_h):
+                for xx in range(atlas_w):
+                    r, g, b = s_px[xx, yy]
+                    if r > 8 or g > 8 or b > 8:
+                        k = (r >> 1, g >> 1, b >> 1)
+                        bi = rgb_cache.get(k)
+                        if bi is None:
+                            bi = min(palette_entries, key=lambda it: (r - it[1]) ** 2 + (g - it[2]) ** 2 + (b - it[3]) ** 2)[0]
+                            rgb_cache[k] = bi
+                        opx[xx, yy] = bi
+            png_buf = io.BytesIO()
+            out_p.save(png_buf, format="PNG")
+            raw_png = png_buf.getvalue()
+            max_rec_id += 1
+            use_fid = max_rec_id
+            new_rec = {"unk1": 0, "id": use_fid, "size": len(raw_png), "real_size": len(raw_png), "is_not_deleted": 1, "magic": 0, "raw_block": bytearray(raw_png)}
+            iff.record_list.append(new_rec)
+            iff.active_records[use_fid] = iff.all_records[use_fid] = new_rec
+            iff.files[f"{new_sname}.PNG" if page_idx == 0 else f"{new_sname}_{page_idx}.PNG"] = use_fid
+
+            blk = bytearray(b"\x00\x2c\x01" + struct.pack("<II", atlas_w, atlas_h) + bytes(own_pal_rgba) + struct.pack("<I", len(placements)))
+            sub_names = []
+            for bx0, by0, sx0, sy0, cw_f, ch_f, _ in placements:
+                sub_nm = _next_short_subname()
+                sub_names.append(sub_nm)
+                kept_names_set.add(sub_nm)
+                blk += sub_nm.encode("ascii") + b"\x00" + struct.pack("<III6I", 1, 360, 360, bx0, by0, sx0, sy0, cw_f, ch_f)
+                new_seq_block += sub_nm.encode("ascii") + b"\x00"
+            new_off = len(img_buf)
+            img_buf += blk
+            for sub_nm in sub_names:
+                kept_records.append((sub_nm, struct.pack("<I", use_fid) + sub_nm.encode("ascii") + b"\x00" + struct.pack("<II", new_off, len(blk))))
+
+        new_soff = len(anims_buf)
+        anims_buf += new_seq_block
+        kept_records.append((new_sname, struct.pack("<I", 0xFFFFFFFF) + new_sname.encode("ascii") + b"\x00" + struct.pack("<II", new_soff, len(new_seq_block))))
+        copied_names.append(new_sname)
+
+    kept_records.sort(key=lambda x: x[0])
+    new_idx = bytearray(struct.pack("<I", len(kept_records)))
+    for _, rb in kept_records:
+        new_idx += rb
+    idx_rec["raw_block"], idx_rec["size"], idx_rec["real_size"] = new_idx, len(new_idx), len(new_idx)
+    img_rec["raw_block"], img_rec["size"], img_rec["real_size"] = img_buf, len(img_buf), len(img_buf)
+    anims_rec["raw_block"], anims_rec["size"], anims_rec["real_size"] = anims_buf, len(anims_buf), len(anims_buf)
+    iff.save(iso_path)
+    del iff, idx_data, img_buf, anims_buf, kept_records, new_idx
+    gc.collect()
+    return f"Перенесены эффекты ГК в {t_uid} (IsoUnit.ff): {', '.join(copied_names)}"
+
+
+_ISO_EXE_ORIG_HEAD = bytes.fromhex("8b 44 24 04 8b 08 b8")
+_ISO_EXE_PATCH_HEAD = bytes.fromhex("b0 01 c2 04 00 b8")
+_ISO_EXE_TAIL = bytes.fromhex("33 d2 39 08")
+
+
+def _find_iso_exe_sig(buf: bytes | bytearray, head: bytes) -> int:
+    pos = 0
+    while True:
+        idx = buf.find(head, pos)
+        if idx == -1 or idx + 15 > len(buf):
+            return -1
+        if buf[idx + 11 : idx + 15] == _ISO_EXE_TAIL:
+            return idx
+        pos = idx + 1
+
+
+def check_iso_exe_patch_status() -> dict:
+    """Проверяет, нужна ли разблокировка эффектов ГК в Discipl2.exe (учитывая кастомный mss32.dll)."""
+    game_dir = _get_game_dir()
+    if not game_dir:
+        return {"ok": False, "status": "no_game_dir", "message": "Не задан путь к папке игры."}
+
+    gpath = Path(game_dir)
+    exe_path = gpath / "Discipl2.exe"
+    if not exe_path.exists():
+        return {"ok": False, "status": "no_exe", "message": "Не найден файл Discipl2.exe."}
+
+    mss_path = gpath / "mss32.dll"
+    if mss_path.exists():
+        try:
+            mss_size = mss_path.stat().st_size
+            if mss_size > 1024 * 1024:
+                return {"ok": True, "status": "modded"}
+        except Exception:
+            pass
+
+    exe_bytes = exe_path.read_bytes()
+    if _find_iso_exe_sig(exe_bytes, _ISO_EXE_PATCH_HEAD) != -1:
+        return {"ok": True, "status": "already_patched"}
+    if _find_iso_exe_sig(exe_bytes, _ISO_EXE_ORIG_HEAD) != -1:
+        return {"ok": True, "status": "needs_patch"}
+    return {"ok": True, "status": "unknown_exe"}
+
+
+def apply_iso_exe_patch() -> dict:
+    """Создаёт нулевой нестираемый бэкап Discipl2.exe и применяет 5-байтный патч разблокировки эффектов ГК."""
+    st = check_iso_exe_patch_status()
+    if st.get("status") in ("modded", "already_patched"):
+        return {"ok": True, "status": st["status"], "message": "Патч не требуется."}
+    if st.get("status") != "needs_patch":
+        raise RuntimeError("Версия Discipl2.exe не поддерживается для автоматического патча эффектов глобальной карты.")
+
+    game_dir = _get_game_dir()
+    root_cfg.ensure_zero_backup(game_dir)
+
+    exe_path = Path(game_dir) / "Discipl2.exe"
+    data = bytearray(exe_path.read_bytes())
+    off = _find_iso_exe_sig(data, _ISO_EXE_ORIG_HEAD)
+    if off == -1:
+        raise RuntimeError("Версия Discipl2.exe не поддерживается для автоматического патча эффектов глобальной карты.")
+
+    data[off : off + 5] = bytes.fromhex("b0 01 c2 04 00")
+    exe_path.write_bytes(data)
+    return {"ok": True, "status": "patched", "message": "Патч Discipl2.exe успешно установлен (оригинал сохранён в нулевом бэкапе)."}
 
 
 def delete_unit_animation_seq(target_uid: str, seq_name: str, domain: str = "battle") -> str:
@@ -1539,7 +1985,7 @@ def inject_iso_unit_anims_to_isounit(
                 shadow_frame_names.append(sh_fn)
                 raw_iso_sh_list = ((iso_shadow_slots_payload or {}).get(action_code) or {}).get(str(d_idx)) or []
                 if f_i < len(raw_iso_sh_list) and raw_iso_sh_list[f_i]:
-                    sh_off_x = 0 if keep_raw_pos else int(round(foot_x - 240 * iso_scale))
+                    sh_off_x = int(shadow_offset_x) if keep_raw_pos else (int(round(foot_x - 240 * iso_scale)) + int(shadow_offset_x))
                     sh_off_y = int(shadow_offset_y) if keep_raw_pos else (int(round(foot_y - 240 * iso_scale)) + int(shadow_offset_y))
                     sh_rgba, sw, sh_h, sdx, sdy = _prepare_rendered_3d_shadow(
                         raw_iso_sh_list[f_i],
@@ -1669,7 +2115,7 @@ def inject_iso_unit_anims_to_isounit(
                     struct.pack("<I", s_fid) + sh_fn.encode("ascii") + b"\x00" + struct.pack("<II", s_off, len(s_blk))
                 ))
 
-            use_pingpong = ((not keep_raw_pos or bool(iso_shadow_slots_payload)) and action_code == "STOP" and len(frame_names) >= 3)
+            use_pingpong = ((not keep_raw_pos) and action_code == "STOP" and len(frame_names) >= 3)
             seq_names = (frame_names + frame_names[-2:0:-1]) if use_pingpong else frame_names
             anim_blk = bytearray(struct.pack("<I", len(seq_names)))
             for fn in seq_names:
@@ -2497,6 +2943,15 @@ def handle_get(handler, path: str) -> bool:
         _send_json(handler, {"ok": True, "atk_len": atk_len})
         return True
 
+    if path == "/api/check_iso_exe_patch":
+        _send_json(handler, check_iso_exe_patch_status())
+        return True
+
+    if path.startswith("/api/scan_iso_donor/"):
+        d_uid = path.split("/")[-1].strip().upper()
+        _send_json(handler, {"ok": True, "donor_uid": d_uid, "layers": scan_iso_donor_effects(d_uid)})
+        return True
+
     if path.startswith("/api/scan_donor/"):
         d_uid = path.split("/")[-1].strip().upper()
         if not (batunits_ff and os.path.exists(batunits_ff) and d_uid):
@@ -2651,14 +3106,14 @@ def handle_get(handler, path: str) -> bool:
                 iso_seqs = {k: v for k, v in all_iso_seqs.items() if k.startswith(eff_iso_uid)}
 
                 iso_atlases = {}
-                def _render_iso_single_frame(fn_up: str, is_sh: bool = False):
+                def _render_iso_single_frame(fn_up: str, is_sh: bool = False, is_eff: bool = False):
                     meta = iso_frames_meta.get(fn_up)
                     if not meta:
                         return None
                     f_id, f_off = meta
                     if f_id not in iff.active_records:
                         return None
-                    akey = (f_id, is_sh)
+                    akey = (f_id, is_sh, is_eff)
                     if akey not in iso_atlases:
                         raw_p = bytes(iff.active_records[f_id]["raw_block"][:iff.active_records[f_id]["size"]])
                         im_a = Image.open(io.BytesIO(raw_p)).convert("RGBA")
@@ -2674,7 +3129,7 @@ def handle_get(handler, path: str) -> bool:
                                         apx[xx, yy] = (10, 12, 18, 165)
                             iso_atlases[akey] = im_a
                         else:
-                            iso_atlases[akey] = remove_magenta(im_a, is_effect=False)
+                            iso_atlases[akey] = remove_magenta(im_a, is_effect=is_eff)
                     atlas = iso_atlases[akey]
 
                     ptr = f_off + 1035
@@ -2718,10 +3173,11 @@ def handle_get(handler, path: str) -> bool:
                         continue
 
                     is_shadow_seq = tail_i.startswith(("SSTO", "SMOV"))
+                    is_iso_eff = len(tail_i) == 5 and tail_i[:3] in ("STO", "MOV") and tail_i[3].isdigit() and int(tail_i[3]) >= 2
                     comp_frames = []
                     f_urls = []
                     for f_fn in seq_fn_list:
-                        f_im = _render_iso_single_frame(f_fn, is_sh=is_shadow_seq)
+                        f_im = _render_iso_single_frame(f_fn, is_sh=is_shadow_seq, is_eff=is_iso_eff)
                         if not f_im:
                             continue
                         if is_shadow_seq:
@@ -2832,9 +3288,9 @@ def handle_post(handler, path: str, on_media_changed=None) -> bool:
     """Обрабатывает POST-запросы Battle Studio. Возвращает True, если маршрут обработан."""
     studio_routes = {
         "/api/convert_fbx_to_glb", "/api/save_unit_sounds", "/api/clone_midgard_voices",
-        "/api/apply_full_iso_3d", "/api/apply_full_3d", "/api/transfer_effect",
+        "/api/apply_full_iso_3d", "/api/apply_full_3d", "/api/transfer_effect", "/api/transfer_iso_effect",
         "/api/apply_to_unit", "/api/apply_iso_2d", "/api/delete_unit_anim",
-        "/api/pick_media_file",
+        "/api/pick_media_file", "/api/apply_iso_exe_patch",
     }
     if path not in studio_routes:
         return False
@@ -3040,6 +3496,24 @@ def _handle_post_inner(handler, path: str, on_media_changed=None) -> bool:
         _send_json(handler, {"ok": True, "message": msg})
         return True
 
+    if path == "/api/apply_iso_exe_patch":
+        res = apply_iso_exe_patch()
+        _send_json(handler, res)
+        return True
+
+    if path == "/api/transfer_iso_effect":
+        msg = transfer_iso_effect_in_isounit(
+            target_uid=str(payload.get("target_uid", "G000UU9001")),
+            donor_uid=str(payload.get("donor_uid", "")),
+            selected_layers=payload.get("layers"),
+            hue_deg=int(payload.get("hue_deg", 0)),
+            sat_pct=int(payload.get("sat_pct", 100)),
+        )
+        if on_media_changed:
+            on_media_changed()
+        _send_json(handler, {"ok": True, "message": msg})
+        return True
+
     if path == "/api/transfer_effect":
         msg = transfer_attack_effect_in_batunits(
             target_uid=str(payload.get("target_uid", "G000UU9001")),
@@ -3106,17 +3580,24 @@ def _handle_post_inner(handler, path: str, on_media_changed=None) -> bool:
                     out_u.append("data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii"))
             return out_u
 
+        custom_sh_in = payload.get("custom_shadows_2d") or {}
         slots_payload = {}
+        shadow_slots_payload = {}
         for base_sc in ("STIL", "ATKA", "HITA"):
             slots_payload[base_sc] = {
                 "A00": _extract_slot_urls(slots_in[f"{base_sc}_A00"], transforms_in.get(f"{base_sc}_A00")),
                 "D00": _extract_slot_urls(slots_in[f"{base_sc}_D00"], transforms_in.get(f"{base_sc}_D00")),
             }
+            sh_a = _extract_slot_urls(custom_sh_in.get(f"{base_sc}_A00")) if custom_sh_in.get(f"{base_sc}_A00") else []
+            sh_d = _extract_slot_urls(custom_sh_in.get(f"{base_sc}_D00")) if custom_sh_in.get(f"{base_sc}_D00") else []
+            if sh_a or sh_d:
+                shadow_slots_payload[base_sc] = {"A00": sh_a, "D00": sh_d}
 
         msg = inject_full_unit_anims_to_batunits(
             target_uid=uid,
             slots_payload=slots_payload,
             keep_raw_pos=True,
+            shadow_slots_payload=shadow_slots_payload or None,
             shadow_off_x=int(payload.get("shadow_off_x", 0)),
             shadow_off_y=int(payload.get("shadow_off_y", 0)),
         )
@@ -3173,10 +3654,19 @@ def _handle_post_inner(handler, path: str, on_media_changed=None) -> bool:
                     out_u.append("data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii"))
             return out_u
 
+        custom_iso_sh_in = payload.get("custom_iso_shadows_2d") or {}
         iso_payload = {"STOP": {}, "MOVE": {}}
+        iso_sh_payload = {"STOP": {}, "MOVE": {}}
+        has_any_iso_sh = False
         for d in range(8):
             iso_payload["STOP"][str(d)] = _extract_iso_urls(iso_in[f"STOP_{d}"], iso_transforms_in.get(f"STOP_{d}"))
             iso_payload["MOVE"][str(d)] = _extract_iso_urls(iso_in[f"MOVE_{d}"], iso_transforms_in.get(f"MOVE_{d}"))
+            if custom_iso_sh_in.get(f"STOP_{d}"):
+                iso_sh_payload["STOP"][str(d)] = _extract_iso_urls(custom_iso_sh_in[f"STOP_{d}"])
+                has_any_iso_sh = True
+            if custom_iso_sh_in.get(f"MOVE_{d}"):
+                iso_sh_payload["MOVE"][str(d)] = _extract_iso_urls(custom_iso_sh_in[f"MOVE_{d}"])
+                has_any_iso_sh = True
 
         msg = inject_iso_unit_anims_to_isounit(
             target_uid=uid,
@@ -3185,6 +3675,7 @@ def _handle_post_inner(handler, path: str, on_media_changed=None) -> bool:
             shadow_type=str(payload.get("shadow_type", "ground")),
             shadow_offset_x=int(payload.get("shadow_offset_x", 0)),
             shadow_offset_y=int(payload.get("shadow_offset_y", 0)),
+            iso_shadow_slots_payload=iso_sh_payload if has_any_iso_sh else None,
         )
         if on_media_changed:
             on_media_changed()

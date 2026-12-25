@@ -224,6 +224,62 @@ def _clone_icon_in_iconbld_ff(iconbld_path: Path, pairs: list[tuple[str, str]]):
         h.save(iconbld_path)
 
 
+def _write_custom_icons_to_iconbld_ff(iconbld_path: Path, custom_icons: list[tuple[str, str]]):
+    """Записывает пользовательские PNG-иконки (<BUILD_ID>.PNG) напрямую в IconBld.ff."""
+    import base64
+    if not iconbld_path.is_file() or not custom_icons:
+        return
+    h = cw.GraphicsFfHandler(iconbld_path)
+    ref_mode = "RGB"
+    ref_size = None
+    ref_fn = next((fn for fn in h.files.keys() if fn.startswith("G000BB") and fn.endswith(".PNG")), None)
+    if ref_fn and h.files[ref_fn] in h.active_records:
+        r_rec = h.active_records[h.files[ref_fn]]
+        with Image.open(io.BytesIO(bytes(r_rec["raw_block"][:r_rec["size"]]))) as ref_im:
+            ref_mode = ref_im.mode
+            ref_size = ref_im.size
+
+    max_uid = max(h.all_records.keys())
+    changed = False
+    for target_bid, data_uri in custom_icons:
+        if not data_uri or "," not in data_uri:
+            continue
+        raw_png = base64.b64decode(data_uri.split(",", 1)[1])
+        with Image.open(io.BytesIO(raw_png)) as src_im:
+            rgba = src_im.convert("RGBA")
+            if ref_size and rgba.size != ref_size:
+                rgba = rgba.resize(ref_size, Image.Resampling.LANCZOS)
+            bg = Image.new("RGBA", rgba.size, (0, 0, 0, 255))
+            comp = Image.alpha_composite(bg, rgba)
+            out_buf = io.BytesIO()
+            if ref_mode == "P":
+                comp.convert("RGB").quantize(colors=256, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE).save(out_buf, format="PNG")
+            else:
+                comp.convert("RGB").save(out_buf, format="PNG")
+            png_bytes = bytearray(out_buf.getvalue())
+
+        t_up = target_bid.strip().upper()
+        for t_fn in (f"{t_up}.PNG",):
+            if t_fn in h.files and h.files[t_fn] in h.active_records:
+                rec = h.active_records[h.files[t_fn]]
+                rec["raw_block"] = png_bytes
+                rec["size"] = len(png_bytes)
+                rec["real_size"] = len(png_bytes)
+            else:
+                max_uid += 1
+                new_rec = {
+                    "unk1": 0, "id": max_uid, "size": len(png_bytes), "real_size": len(png_bytes),
+                    "is_not_deleted": 1, "magic": 0, "raw_block": png_bytes,
+                }
+                h.record_list.append(new_rec)
+                h.active_records[max_uid] = new_rec
+                h.all_records[max_uid] = new_rec
+                h.files[t_fn] = max_uid
+            changed = True
+    if changed:
+        h.save(iconbld_path)
+
+
 def _add_building_to_capital_ff_and_dat(game_dir: Path, race_up: str, pairs: list[tuple[str, str]]):
     """Клонирует спрайт в Capital.ff с сортировкой INDEX.OPT и прописывает в Capital.dat."""
     if not pairs:
@@ -677,6 +733,13 @@ def save_build_tree_layout(payload: dict | None = None, **kwargs) -> tuple[bool,
 
     if icon_pairs_to_clone:
         _clone_icon_in_iconbld_ff(iconbld_path, icon_pairs_to_clone)
+    custom_icons_list = [
+        (sl["build_id"], str(sl.get("custom_icon_b64") or ""))
+        for sl in slots
+        if str(sl.get("custom_icon_b64") or "").startswith("data:image/")
+    ]
+    if custom_icons_list:
+        _write_custom_icons_to_iconbld_ff(iconbld_path, custom_icons_list)
 
     if dlg_path.is_file():
         dlg_txt = dlg_path.read_text(encoding="cp1251", errors="ignore")
@@ -814,4 +877,5 @@ def get_build_tree_assets() -> dict:
         frames[race_up] = _file_to_data_uri(cb_dir / f"buildframe_{rc}.png")
         bgs[race_up] = _file_to_data_uri(cb_dir / f"build_bg_{rc}.png")
     branch_v = _file_to_data_uri(cb_dir / "buildframe_branch.png")
-    return {"frames": frames, "bgs": bgs, "branch_v": branch_v}
+    bld_icon_frame = _file_to_data_uri(cb_dir / "bld_frame.PNG") or _file_to_data_uri(cb_dir / "bld_frame.png")
+    return {"frames": frames, "bgs": bgs, "branch_v": branch_v, "bld_icon_frame": bld_icon_frame}

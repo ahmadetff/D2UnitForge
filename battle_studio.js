@@ -395,11 +395,14 @@
             <button type="button" id="bsBtn2DSideD00" onclick="bsSet2DSide('D00')" style="flex:1;">🛡️ Сторона D00</button>
           </div>
           <div id="bsBat2DSlotsBox" style="display:flex; flex-direction:column; gap:5px;"></div>
-          <div class="bs-row" style="background:#162421; border:1px solid #2b4741; border-radius:5px; padding:4px 6px;">
-            <label style="font-size:11px; color:#a3e4d7;">🌑 Тень боя dX:</label>
-            <input type="number" id="bsBatShadowOffX" value="0" style="width:52px; padding:2px 4px; font-size:11px;" oninput="bsOnBatShadowOffsetChange()">
+          <div class="bs-row" style="background:#162421; border:1px solid #2b4741; border-radius:5px; padding:4px 6px; flex-wrap:wrap;">
+            <label style="font-size:11px; color:#a3e4d7;">🌑 Тень:</label>
+            <button type="button" id="bsBtnBatShadAuto" onclick="bsSetBatCustomShadowMode(false)" style="padding:2px 6px; font-size:11px; border-color:#48c9b0; color:#48c9b0;" title="Автоматический расчёт тени из силуэта">Авто</button>
+            <button type="button" id="bsBtnBatShadCustom" onclick="bsSetBatCustomShadowMode(true)" style="padding:2px 6px; font-size:11px;" title="Отключить авторендер и загрузить свои тени (.gif/.png)">Свои</button>
+            <label style="font-size:11px; color:#a3e4d7;">dX:</label>
+            <input type="number" id="bsBatShadowOffX" value="0" style="width:48px; padding:2px 3px; font-size:11px;" oninput="bsOnBatShadowOffsetChange()">
             <label style="font-size:11px; color:#a3e4d7;">dY:</label>
-            <input type="number" id="bsBatShadowOffY" value="0" style="width:52px; padding:2px 4px; font-size:11px;" oninput="bsOnBatShadowOffsetChange()">
+            <input type="number" id="bsBatShadowOffY" value="0" style="width:48px; padding:2px 3px; font-size:11px;" oninput="bsOnBatShadowOffsetChange()">
             <button type="button" style="padding:2px 6px; font-size:11px;" onclick="document.getElementById('bsBatShadowOffX').value=0; document.getElementById('bsBatShadowOffY').value=0; bsOnBatShadowOffsetChange();" title="Сбросить сдвиг тени">🎯</button>
           </div>
           <div id="bsSlots2DStatus" style="font-size:11px; color:#aaa;">Загружено боевых .gif (0/6): нет</div>
@@ -423,10 +426,11 @@
             <label style="font-size:11px; color:#a3e4d7;">🌑 Тень ГК:</label>
             <button type="button" id="bsBtnIsoShadGround" onclick="bsSetIsoShadowMode('ground', 0)" style="padding:2px 6px; font-size:11px; border-color:#48c9b0; color:#48c9b0;">Вариант 1</button>
             <button type="button" id="bsBtnIsoShadFly" onclick="bsSetIsoShadowMode('fly', 0)" style="padding:2px 6px; font-size:11px;">Вариант 2</button>
+            <button type="button" id="bsBtnIsoShadCustom" onclick="bsSetIsoShadowMode('custom', 0)" style="padding:2px 6px; font-size:11px;" title="Отключить авторендер и загрузить свои тени для ГК (.gif/.png)">Свои</button>
             <label style="font-size:11px; color:#a3e4d7;">dX:</label>
-            <input type="number" id="bsIsoShadowOffX" value="0" style="width:46px; padding:2px 3px; font-size:11px;" title="Сдвиг тени ГК по X (px)" oninput="bsOnIsoShadowOffsetChange()">
+            <input type="number" id="bsIsoShadowOffX" value="0" style="width:44px; padding:2px 3px; font-size:11px;" title="Сдвиг тени ГК по X (px)" oninput="bsOnIsoShadowOffsetChange()">
             <label style="font-size:11px; color:#a3e4d7;">dY:</label>
-            <input type="number" id="bsIsoShadowOffY" value="0" style="width:46px; padding:2px 3px; font-size:11px;" title="Сдвиг тени ГК по Y (px)" oninput="bsOnIsoShadowOffsetChange()">
+            <input type="number" id="bsIsoShadowOffY" value="0" style="width:44px; padding:2px 3px; font-size:11px;" title="Сдвиг тени ГК по Y (px)" oninput="bsOnIsoShadowOffsetChange()">
           </div>
           <div id="bsIso2DStatus" style="font-size:11px; color:#aaa;">Загружено ГК .gif (0/16): Покой 0/8, Движение 0/8</div>
           <button type="button" class="bs-primary" onclick="bsApplyIso2DToGameUnit(this)">🗺️ Вшить 2D для ГК (Покой + Движение)</button>
@@ -476,9 +480,23 @@
             <label style="font-size:11px;">Масштаб боя: <span id="bsScaleVal">1.00</span>x</label>
             <input type="range" id="bsScaleRange" min="0.2" max="3.0" step="0.05" value="1.0" oninput="document.getElementById('bsScaleVal').textContent=Number(this.value).toFixed(2); if (typeof bsUpdateFbxTransform === 'function') bsUpdateFbxTransform();">
           </div>
-          <div class="bs-row">
-            <label style="font-size:11px;">Кадров (рендер боя): <span id="bsMaxFramesVal">16</span></label>
-            <input type="range" id="bsMaxFrames" min="4" max="20" value="16" oninput="document.getElementById('bsMaxFramesVal').textContent=this.value;">
+          <div id="bs3DBatTimingBox" class="bs-card" style="padding:6px 8px; gap:5px; background:#141a1d; border-color:#264b46;">
+            <div class="bs-row">
+              <span style="font-size:11px; color:#00ffcc; font-weight:700;">⏱️ Тайминг боя: <span id="bs3DBatSlotTag">STIL</span></span>
+              <label style="font-size:11px; display:flex; align-items:center; gap:4px; cursor:pointer;">
+                <input type="checkbox" id="bs3DBatPingPong" onchange="bsSaveActive3DSlotTiming('battle')"> Пинг-понг
+              </label>
+            </div>
+            <div class="bs-row">
+              <label style="font-size:11px;">Растяжение: <span id="bs3DBatStretchVal">1.00</span>x → <b id="bs3DBatFramesOut" style="color:#f1c40f;">16</b> кадр.</label>
+              <input type="range" id="bs3DBatStretch" min="0.10" max="6.0" step="0.05" value="1.0" oninput="bsSaveActive3DSlotTiming('battle')">
+            </div>
+            <div class="bs-row">
+              <label style="font-size:11px;">Обрезка: <span id="bs3DBatTrimVal">0% – 100%</span></label>
+              <input type="range" id="bs3DBatTrimStart" min="0" max="95" step="1" value="0" title="Начало отрезка (%)" oninput="bsSaveActive3DSlotTiming('battle')">
+              <input type="range" id="bs3DBatTrimEnd" min="5" max="100" step="1" value="100" title="Конец отрезка (%)" oninput="bsSaveActive3DSlotTiming('battle')">
+            </div>
+            <input type="hidden" id="bsMaxFrames" min="4" max="48" value="16">
           </div>
           <div class="bs-row">
             <label>Угол A00 (Y): <span id="bsFbxRotVal">40</span>°</label>
@@ -533,9 +551,23 @@
             <label>Масштаб на карте: <span id="bsIsoScaleVal">0.42</span>x</label>
             <input type="range" id="bsIsoScale" min="0.15" max="1.20" step="0.02" value="0.42" oninput="document.getElementById('bsIsoScaleVal').textContent=Number(this.value).toFixed(2); if (window.bsHasActiveIso && window.bsHasActiveIso()) bsPreviewIsoSlot();">
           </div>
-          <div class="bs-row">
-            <label style="font-size:11px;">Кадров (рендер ГК): <span id="bsIsoMaxFramesVal">10</span></label>
-            <input type="range" id="bsIsoMaxFrames" min="8" max="16" value="10" oninput="document.getElementById('bsIsoMaxFramesVal').textContent=this.value;">
+          <div id="bs3DIsoTimingBox" class="bs-card" style="padding:6px 8px; gap:5px; background:#141a1d; border-color:#264b46;">
+            <div class="bs-row">
+              <span style="font-size:11px; color:#48c9b0; font-weight:700;">⏱️ Тайминг ГК: <span id="bs3DIsoSlotTag">STOP</span></span>
+              <label style="font-size:11px; display:flex; align-items:center; gap:4px; cursor:pointer;">
+                <input type="checkbox" id="bs3DIsoPingPong" onchange="bsSaveActive3DSlotTiming('iso')"> Пинг-понг
+              </label>
+            </div>
+            <div class="bs-row">
+              <label style="font-size:11px;">Растяжение: <span id="bs3DIsoStretchVal">1.00</span>x → <b id="bs3DIsoFramesOut" style="color:#f1c40f;">10</b> кадр.</label>
+              <input type="range" id="bs3DIsoStretch" min="0.10" max="6.0" step="0.05" value="1.0" oninput="bsSaveActive3DSlotTiming('iso')">
+            </div>
+            <div class="bs-row">
+              <label style="font-size:11px;">Обрезка: <span id="bs3DIsoTrimVal">0% – 100%</span></label>
+              <input type="range" id="bs3DIsoTrimStart" min="0" max="95" step="1" value="0" title="Начало отрезка (%)" oninput="bsSaveActive3DSlotTiming('iso')">
+              <input type="range" id="bs3DIsoTrimEnd" min="5" max="100" step="1" value="100" title="Конец отрезка (%)" oninput="bsSaveActive3DSlotTiming('iso')">
+            </div>
+            <input type="hidden" id="bsIsoMaxFrames" min="8" max="32" value="10">
           </div>
           <button type="button" class="bs-primary" onclick="bsCaptureAndApplyIso3D()">🗺️ Вшить глобальные 3D (STOP0..7 + MOVE0..7)</button>
         </div>
@@ -627,9 +659,13 @@
         </div>
 
         <div id="bsCardEffects" class="bs-card" style="padding:8px; border-color:#9b59b6; flex-shrink:0;">
-          <div class="bs-row" style="gap:4px;">
+          <div class="bs-row" style="gap:4px; flex-wrap:wrap;">
             <label style="color:#d291ff; font-weight:bold; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">✨ Эффекты</label>
-            <div style="display:flex; align-items:center; gap:4px; flex-shrink:0;">
+            <div style="display:flex; align-items:center; gap:3px;">
+              <button type="button" id="bsEffDomainBtnBattle" onclick="bsSetEffectDomain('battle')" style="padding:2px 6px; font-size:10px; border-color:#d291ff; color:#d291ff; background:rgba(210,145,255,0.14);" title="Боевые эффекты (BatUnits.ff)">⚔️ Бой</button>
+              <button type="button" id="bsEffDomainBtnIso" onclick="bsSetEffectDomain('iso')" style="padding:2px 6px; font-size:10px;" title="Эффекты на глобальной карте (IsoUnit.ff: STO20..7 / MOV20..7)">🗺️ ГК</button>
+            </div>
+            <div id="bsEffBattleSideControls" style="display:flex; align-items:center; gap:4px; flex-shrink:0;">
               <select id="bsEffBaseAnimSelect" onchange="bsSetEffectBaseAnim(this.value)" title="Выберите анимацию юнита для калибровки и трекинга эффекта" style="padding:2px 5px; font-size:11px; background:#1c1c28; color:#ffd54f; border:1px solid #4d3d66; border-radius:4px;">
                 <option value="HMOVA1" selected>HMOVA1 (Атака)</option>
                 <option value="STILA1">STILA1 (Стойка)</option>
@@ -638,6 +674,16 @@
               </select>
               <button type="button" id="bsEffSideBtnA00" onclick="bsSetEffectPreviewSide('A00')" style="padding:2px 7px; font-size:11px; border-color:#d291ff; color:#d291ff; background:rgba(210,145,255,0.14);" title="Показать сторону A00 целевого юнита под эффектами">⚔️ A00</button>
               <button type="button" id="bsEffSideBtnD00" onclick="bsSetEffectPreviewSide('D00')" style="padding:2px 7px; font-size:11px;" title="Показать сторону D00 целевого юнита под эффектами">🛡️ D00</button>
+            </div>
+          </div>
+          <div id="bsEffIsoControls" class="bs-knob-card" style="display:none; padding:5px 8px;">
+            <div id="bsIsoKnobEff" class="bs-iso-knob" style="width:66px; height:66px;" title="Выберите направление юнита на ГК (0..7) для настройки эффекта"></div>
+            <div style="display:flex; flex-direction:column; gap:4px; min-width:0; flex:1;">
+              <div style="font-size:11px; color:#a3e4d7; font-weight:700;">🧭 Направление ГК: <span id="bsIsoKnobEffLabel" style="color:#d291ff;">0: ↙ Левый низ</span></div>
+              <div style="display:flex; gap:4px;">
+                <button type="button" id="bsEffIsoActSTOP" onclick="bsSetEffectIsoAction('STOP')" style="flex:1; padding:2px 5px; font-size:10px; border-color:#d291ff; color:#d291ff; background:rgba(210,145,255,0.14);">🧍 Покой (STO2)</button>
+                <button type="button" id="bsEffIsoActMOVE" onclick="bsSetEffectIsoAction('MOVE')" style="flex:1; padding:2px 5px; font-size:10px;">🏃 Движение (MOV2)</button>
+              </div>
             </div>
           </div>
           <div style="display:flex; flex-direction:column; gap:4px; width:100%;">
@@ -804,15 +850,20 @@
     bsPreviewSide = "A00";
     bsActiveStageEyeId = "";
 
+    bsBatCustomShadowMode = false;
     Object.keys(bs2DSlotFrames).forEach(k => {
       bs2DSlotFrames[k] = "";
       bs2DSlotTransforms[k] = { dx: 0, dy: 0, scale: 1.0 };
     });
+    Object.keys(bs2DShadowFrames).forEach(k => { bs2DShadowFrames[k] = ""; });
+    Object.keys(bs2DShadowNames).forEach(k => { delete bs2DShadowNames[k]; });
     Object.keys(bsIso2DSlotFrames).forEach(k => {
       bsIso2DSlotFrames[k] = "";
       delete bsIso2DSlotTransforms[k];
     });
     Object.keys(bsIso2DSlotNames).forEach(k => { delete bsIso2DSlotNames[k]; });
+    Object.keys(bsIso2DShadowFrames).forEach(k => { bsIso2DShadowFrames[k] = ""; });
+    Object.keys(bsIso2DShadowNames).forEach(k => { delete bsIso2DShadowNames[k]; });
     bsUpdate2DSlotsStatus();
     bsUpdateIso2DStatus();
 
@@ -957,6 +1008,57 @@
   };
 
   let bsEffBaseAnimPrefix = "HMOVA1";
+  let bsEffDomain = "battle"; // "battle" | "iso"
+  let bsEffIsoAction = "STOP"; // "STOP" | "MOVE"
+  let bsEffIsoDir = 0;
+
+  window.bsSetEffectDomain = function (dom) {
+    bsEffDomain = dom === "iso" ? "iso" : "battle";
+    const isIso = bsEffDomain === "iso";
+    const bBat = document.getElementById("bsEffDomainBtnBattle");
+    const bIso = document.getElementById("bsEffDomainBtnIso");
+    if (bBat) {
+      bBat.style.borderColor = !isIso ? "#d291ff" : "#3f3f55";
+      bBat.style.color = !isIso ? "#d291ff" : "#fff";
+      bBat.style.background = !isIso ? "rgba(210,145,255,0.14)" : "#262635";
+    }
+    if (bIso) {
+      bIso.style.borderColor = isIso ? "#48c9b0" : "#3f3f55";
+      bIso.style.color = isIso ? "#48c9b0" : "#fff";
+      bIso.style.background = isIso ? "rgba(72,201,176,0.14)" : "#262635";
+    }
+    const batSide = document.getElementById("bsEffBattleSideControls");
+    const isoCtrl = document.getElementById("bsEffIsoControls");
+    if (batSide) batSide.style.display = isIso ? "none" : "flex";
+    if (isoCtrl) isoCtrl.style.display = isIso ? "flex" : "none";
+
+    bsScannedDonorLayers = [];
+    bsEffTrackerState.frameIdx = 0;
+    bsEffTrackerState.pendingPointB = false;
+    bsRenderDonorLayersList();
+    bsRenderEffectOverlays();
+  };
+
+  window.bsSetEffectIsoAction = function (act) {
+    bsEffIsoAction = act === "MOVE" ? "MOVE" : "STOP";
+    const bS = document.getElementById("bsEffIsoActSTOP");
+    const bM = document.getElementById("bsEffIsoActMOVE");
+    if (bS) {
+      const on = bsEffIsoAction === "STOP";
+      bS.style.borderColor = on ? "#d291ff" : "#3f3f55";
+      bS.style.color = on ? "#d291ff" : "#fff";
+      bS.style.background = on ? "rgba(210,145,255,0.14)" : "#262635";
+    }
+    if (bM) {
+      const on = bsEffIsoAction === "MOVE";
+      bM.style.borderColor = on ? "#d291ff" : "#3f3f55";
+      bM.style.color = on ? "#d291ff" : "#fff";
+      bM.style.background = on ? "rgba(210,145,255,0.14)" : "#262635";
+    }
+    bsEffTrackerState.frameIdx = 0;
+    bsRenderDonorLayersList();
+    bsRenderEffectOverlays();
+  };
 
   window.bsSetEffectBaseAnim = function (prefix) {
     bsEffBaseAnimPrefix = String(prefix || "HMOVA1").trim().toUpperCase();
@@ -976,6 +1078,14 @@
   };
 
   function bsGetCurrentEffUnitAnim() {
+    if (bsEffDomain === "iso") {
+      const isoPool = Array.isArray(bsTargetIsoAnims) ? bsTargetIsoAnims : [];
+      const wanted = `${bsEffIsoAction}${bsEffIsoDir}`;
+      return isoPool.find(a => (a.suffix || "").toUpperCase() === wanted)
+          || isoPool.find(a => (a.suffix || "").toUpperCase() === `STOP${bsEffIsoDir}`)
+          || isoPool[0]
+          || null;
+    }
     const side = bsEffUnitSide || "A00";
     const pref = bsEffBaseAnimPrefix || "HMOVA1";
     const act4 = pref.slice(0, 4);
@@ -1310,10 +1420,14 @@
 
     // 1. Подкладываем текущий кадр модельки целевого юнита под эффекты
     const unitFrameSrc = (baseAnim && (frameUrls[fIdx] || baseAnim.data_url)) || "";
-    if (bsEffShowUnit && unitFrameSrc) {
+    if ((bsEffShowUnit || bsEffDomain === "iso") && unitFrameSrc) {
       const unitImg = document.createElement("img");
       unitImg.src = unitFrameSrc;
-      unitImg.style.cssText = "position:absolute; left:0; top:0; width:800px; height:600px; pointer-events:none; z-index:1;";
+      if (bsEffDomain === "iso") {
+        unitImg.style.cssText = "position:absolute; left:220px; top:120px; width:360px; height:360px; pointer-events:none; z-index:1;";
+      } else {
+        unitImg.style.cssText = "position:absolute; left:0; top:0; width:800px; height:600px; pointer-events:none; z-index:1;";
+      }
       box.appendChild(unitImg);
     }
 
@@ -1322,6 +1436,10 @@
     // 2. Поверх накладываем видимые слои эффектов (синхронизируем кадр эффекта с fIdx!)
     const visibleLayers = bsScannedDonorLayers.filter(l => {
       if (!l.visible || !l.data_url) return false;
+      if (bsEffDomain === "iso") {
+        const tSfx = String(l.target_suffix || l.suffix || "").toUpperCase();
+        return !tSfx || tSfx.endsWith(String(bsEffIsoDir));
+      }
       if (!bsEffShowUnit) return true;
       const lSide = (l.side || "").toUpperCase();
       return !lSide || lSide === side || lSide === "B00";
@@ -1381,7 +1499,11 @@
       } else {
         const img = document.createElement("img");
         img.src = effSrc;
-        img.style.cssText = "position:absolute; left:0; top:0; width:800px; height:600px; pointer-events:none; mix-blend-mode:screen; z-index:2; transform-origin:400px 300px;";
+        if (bsEffDomain === "iso") {
+          img.style.cssText = "position:absolute; left:220px; top:120px; width:360px; height:360px; pointer-events:none; mix-blend-mode:screen; z-index:2; transform-origin:180px 180px;";
+        } else {
+          img.style.cssText = "position:absolute; left:0; top:0; width:800px; height:600px; pointer-events:none; mix-blend-mode:screen; z-index:2; transform-origin:400px 300px;";
+        }
         img.style.filter = `hue-rotate(${hue}deg) saturate(${sat}%)`;
         img.style.transform = `translate(${tf.dx}px, ${tf.dy}px) rotate(${tf.rot}deg) scale(${tf.scale.toFixed(4)})`;
         box.appendChild(img);
@@ -1433,8 +1555,11 @@
 
   window.bsAddCustomEffectFile = async function (fileObj) {
     if (!fileObj) return;
-    const side = bsEffUnitSide || "A00";
-    const defaultTarget = `HMOVA2${side}`;
+    const isIso = (bsEffDomain === "iso");
+    const side = isIso ? String(bsEffIsoDir) : (bsEffUnitSide || "A00");
+    const defaultTarget = isIso
+      ? `${bsEffIsoAction === "MOVE" ? "MOV" : "STO"}2${bsEffIsoDir}`
+      : `HMOVA2${side}`;
     const rawStem = (fileObj.name || "CUSTOM").replace(/\.[^.]+$/, "").toUpperCase().replace(/[^A-Z0-9_]/g, "").slice(0, 10) || "CUSTOM";
 
     const dataUrl = await new Promise((res) => {
@@ -1482,15 +1607,17 @@
         const cnt = dec.tracks.selectedTrack.frameCount || 1;
         newLayer.frames = cnt;
         if (cnt > 1) {
+          const cw = dec.tracks.selectedTrack.codedWidth || (isIso ? 360 : 800);
+          const ch = dec.tracks.selectedTrack.codedHeight || (isIso ? 360 : 600);
           const cvs = document.createElement("canvas");
-          cvs.width = 800;
-          cvs.height = 600;
+          cvs.width = cw;
+          cvs.height = ch;
           const ctx = cvs.getContext("2d");
           const urls = [];
           for (let fi = 0; fi < cnt; fi++) {
             const res = await dec.decode({ frameIndex: fi });
-            ctx.clearRect(0, 0, 800, 600);
-            ctx.drawImage(res.image, 0, 0, 800, 600);
+            ctx.clearRect(0, 0, cw, ch);
+            ctx.drawImage(res.image, 0, 0, cw, ch);
             res.image.close();
             urls.push(cvs.toDataURL("image/png"));
           }
@@ -1511,7 +1638,8 @@
     if (!listEl) return;
     listEl.innerHTML = "";
 
-    const side = bsEffUnitSide || "A00";
+    const isIso = (bsEffDomain === "iso");
+    const side = isIso ? `Напр. ${bsEffIsoDir}` : (bsEffUnitSide || "A00");
 
     // Верхняя плашка добавления своего эффекта (.gif / .png) с диска
     const addBar = document.createElement("div");
@@ -1530,6 +1658,10 @@
     const itemsToShow = bsScannedDonorLayers
       .map((lyr, idx) => ({ lyr, idx }))
       .filter(({ lyr }) => {
+        if (isIso) {
+          const sfxCheck = String(lyr.target_suffix || lyr.suffix || "").toUpperCase();
+          return !sfxCheck || sfxCheck.endsWith(String(bsEffIsoDir));
+        }
         if (!bsEffShowUnit) return true;
         const lSide = (lyr.side || "").toUpperCase();
         return !lSide || lSide === side || lSide === "B00";
@@ -1563,22 +1695,26 @@
           ? "D00"
           : (origSfx.endsWith("A00") || lyrSideUp === "A00" ? "A00" : "B00");
 
-        // Формируем список всех стандартных слотов эффектов для этой стороны + общие B00
-        const baseSlots = [
-          `HMOVA2${sideTail}`,
-          `HHITA2${sideTail}`,
-          `STILA2${sideTail}`,
-          `IDLEA2${sideTail}`,
-          `TUCHA1${sideTail}`,
-          `HEFFA1${sideTail}`,
-          "TUCHA1B00",
-          "HEFFA1B00",
-        ];
+        // Формируем список всех стандартных слотов эффектов для этой стороны/направления
+        const baseSlots = isIso
+          ? [`STO2${bsEffIsoDir}`, `MOV2${bsEffIsoDir}`]
+          : [
+              `HMOVA2${sideTail}`,
+              `HHITA2${sideTail}`,
+              `STILA2${sideTail}`,
+              `IDLEA2${sideTail}`,
+              `TUCHA1${sideTail}`,
+              `HEFFA1${sideTail}`,
+              "TUCHA1B00",
+              "HEFFA1B00",
+            ];
         if (!isCustomFile && origSfx) {
           baseSlots.push(origSfx);
         }
         const uniqueSlots = Array.from(new Set(baseSlots));
-        const defaultSlot = `HMOVA2${sideTail === "B00" ? "A00" : sideTail}`;
+        const defaultSlot = isIso
+          ? `${bsEffIsoAction === "MOVE" ? "MOV" : "STO"}2${bsEffIsoDir}`
+          : `HMOVA2${sideTail === "B00" ? "A00" : sideTail}`;
         const rawTarget = String(lyr.target_suffix || "").toUpperCase();
         const curTarget = (!rawTarget || rawTarget.startsWith("FILE:")) ? defaultSlot : rawTarget;
         if (!uniqueSlots.includes(curTarget)) uniqueSlots.unshift(curTarget);
@@ -1641,8 +1777,9 @@
   window.bsScanDonorEffects = async function () {
     const donor = (document.getElementById("bsEffDonorUid")?.value || "").trim().toUpperCase();
     if (!donor) { await bsAlert("Введите ID юнита-донора!"); return; }
-    bsSetStatus(`⏳ Сканируем все слои эффектов у ${donor}...`);
-    const resp = await fetch(`/api/scan_donor/${donor}`);
+    const isIsoEff = (bsEffDomain === "iso");
+    bsSetStatus(`⏳ Сканируем слои эффектов ${isIsoEff ? "ГК (IsoUnit.ff)" : "боя"} у ${donor}...`);
+    const resp = await fetch(isIsoEff ? `/api/scan_iso_donor/${donor}` : `/api/scan_donor/${donor}`);
     const data = await resp.json();
     if (!data.ok) { bsSetStatus(data.message || "Ошибка сканирования"); return; }
 
@@ -1714,8 +1851,54 @@
       await bsAlert("Включите значок глаза (👁️) у нужного эффекта атаки и/или попадания перед вшиванием!");
       return;
     }
-    bsSetStatus(clearOnly ? "⏳ Очищаем эффекты..." : `⏳ Вшиваем выбранные слои от ${donor} в ${uid}...`);
-    const resp = await fetch("/api/transfer_effect", {
+    const isIsoEff = (bsEffDomain === "iso");
+    if (isIsoEff && !clearOnly) {
+      try {
+        const chkResp = await fetch("/api/check_iso_exe_patch");
+        const chkData = await chkResp.json();
+        if (!chkData || !chkData.ok || chkData.status === "unknown_exe") {
+          const unsupMsg = (chkData && chkData.message) || "Версия Discipl2.exe не поддерживается для автоматического патча эффектов глобальной карты.";
+          bsSetStatus("❌ " + unsupMsg);
+          await bsAlert("❌ " + unsupMsg);
+          return;
+        }
+        if (chkData.status === "needs_patch") {
+          const confirmed = await bsConfirm(
+            "Обнаружена не модифицированная версия игры.\n\n" +
+            "Эффекты глобальной карты не работают у всех юнитов на стандартной версии, " +
+            "за исключением разрешённого списка юнитов.\n\n" +
+            "Будет предпринята попытка установить патч для Discipl2.exe (оригинал сохранится в нестираемом нулевом бэкапе).\n\n" +
+            "Продолжить?",
+            "Патч эффектов глобальной карты",
+            false
+          );
+          if (!confirmed) {
+            bsSetStatus("Отменено пользователем: патч Discipl2.exe и вшивание эффектов ГК не выполнены.");
+            return;
+          }
+          bsSetStatus("⏳ Создаём нулевой бэкап и устанавливаем патч для Discipl2.exe...");
+          const patchResp = await fetch("/api/apply_iso_exe_patch", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: "{}"
+          });
+          const patchData = await patchResp.json();
+          if (!patchResp.ok || !patchData.ok) {
+            const errMsg = patchData.message || "Не удалось применить патч к Discipl2.exe.";
+            bsSetStatus("❌ " + errMsg);
+            await bsAlert("❌ " + errMsg);
+            return;
+          }
+        }
+      } catch (e) {
+        const errMsg = "Ошибка проверки/патча Discipl2.exe: " + (e?.message || e);
+        bsSetStatus("❌ " + errMsg);
+        await bsAlert("❌ " + errMsg);
+        return;
+      }
+    }
+    bsSetStatus(clearOnly ? "⏳ Очищаем эффекты..." : `⏳ Вшиваем выбранные слои ${isIsoEff ? "ГК (IsoUnit.ff)" : ""} в ${uid}...`);
+    const resp = await fetch(isIsoEff ? "/api/transfer_iso_effect" : "/api/transfer_effect", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -2200,11 +2383,50 @@
 
   let bsCurrent2DSide = "A00";
   let bsActive2DSlotKey = "";
+  let bsBatCustomShadowMode = false;
   const bs2DSlotFrames = {
     STIL_A00: "", ATKA_A00: "", HITA_A00: "",
     STIL_D00: "", ATKA_D00: "", HITA_D00: "",
   };
   const bs2DSlotNames = {};
+  const bs2DShadowFrames = {
+    STIL_A00: "", ATKA_A00: "", HITA_A00: "",
+    STIL_D00: "", ATKA_D00: "", HITA_D00: "",
+  };
+  const bs2DShadowNames = {};
+
+  window.bsSetBatCustomShadowMode = function (isCustom) {
+    bsBatCustomShadowMode = Boolean(isCustom);
+    const bA = document.getElementById("bsBtnBatShadAuto");
+    const bC = document.getElementById("bsBtnBatShadCustom");
+    if (bA) {
+      bA.style.borderColor = !bsBatCustomShadowMode ? "#48c9b0" : "#3f3f55";
+      bA.style.color = !bsBatCustomShadowMode ? "#48c9b0" : "#fff";
+    }
+    if (bC) {
+      bC.style.borderColor = bsBatCustomShadowMode ? "#48c9b0" : "#3f3f55";
+      bC.style.color = bsBatCustomShadowMode ? "#48c9b0" : "#fff";
+    }
+    bsRenderBat2DSlots();
+    bsOnBatShadowOffsetChange();
+  };
+
+  window.bsLoad2DShadowSlot = async function (slotBase, fileObj) {
+    if (!fileObj) return;
+    const key = `${slotBase}_${bsCurrent2DSide}`;
+    const b64 = await new Promise((res) => {
+      const r = new FileReader();
+      r.onload = () => res(r.result);
+      r.readAsDataURL(fileObj);
+    });
+    bs2DShadowFrames[key] = b64;
+    bs2DShadowNames[key] = fileObj.name || `${key}_SHAD.gif`;
+    bsRenderBat2DSlots();
+    if (bsActive2DSlotKey === key && bs2DSlotFrames[key]) {
+      bsShow2DDataUrl(key, bs2DSlotFrames[key], "");
+    }
+    bsSetStatus(`🌑 Загружена своя тень для ${key}: ${fileObj.name}`);
+  };
   const bs2DSlotTransforms = {
     STIL_A00: { dx: 0, dy: 0, scale: 1.0 },
     ATKA_A00: { dx: 0, dy: 0, scale: 1.0 },
@@ -2242,6 +2464,23 @@
         <button type="button" id="${eyeId}" class="${isEyeActive ? "bs-eye-active" : ""}" onclick="bsPreview2DSlot('${item.code}')" title="${item.title}">👁️</button>
       `;
       box.appendChild(row);
+      if (bsBatCustomShadowMode) {
+        const shLoaded = Boolean(bs2DShadowFrames[key]);
+        const shName = bs2DShadowNames[key] || (shLoaded ? `${key}_SHAD.gif` : "Не выбран (авто)");
+        const shRow = document.createElement("div");
+        shRow.className = "bs-row";
+        shRow.style.paddingLeft = "14px";
+        shRow.innerHTML = `
+          <label style="min-width:91px; font-size:10px; color:${shLoaded ? "#58d68d" : "#7f9c96"};">${shLoaded ? "✅ " : "↳ "}🌑 Тень:</label>
+          <label class="bs-slot-dropzone" style="flex:1; min-width:0; display:flex; align-items:center; gap:5px; background:#1b2421; border:1px solid ${shLoaded ? "#3c6e63" : "#2e3d39"}; border-radius:4px; padding:2px 6px; cursor:pointer; font-size:10px; color:${shLoaded ? "#a3e4d7" : "#7f9c96"};" title="${shName} (перетащите .gif/.png тени)">
+            <span style="background:#2b3d37; color:#fff; padding:1px 4px; border-radius:3px; flex-shrink:0;">📁</span>
+            <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${shName}</span>
+            <input type="file" accept=".gif,.png" style="display:none;" onchange="bsLoad2DShadowSlot('${item.code}', this.files[0])">
+          </label>
+          ${shLoaded ? `<button type="button" style="padding:1px 5px; font-size:10px; color:#ff7675;" onclick="bs2DShadowFrames['${key}']=''; delete bs2DShadowNames['${key}']; bsRenderBat2DSlots(); bsOnBatShadowOffsetChange();" title="Очистить свою тень">×</button>` : ""}
+        `;
+        box.appendChild(shRow);
+      }
     });
   }
 
@@ -2578,9 +2817,13 @@
           frameUrls.push(tmp.toDataURL("image/png"));
         }
 
+        const customIsoShUrl = (bsIsoShadowType === "custom" && bsIso2DShadowFrames[bsLastIsoPreviewKey]) ? bsIso2DShadowFrames[bsLastIsoPreviewKey] : "";
+        const customIsoShList = customIsoShUrl ? await bsDecodeCustomShadowFrames(customIsoShUrl, cw, ch, userShadOffX, userShadOffY) : [];
         const unionBox = (uMaxX >= uMinX && uMaxY >= uMinY) ? { minX: uMinX, minY: uMinY, maxX: uMaxX, maxY: uMaxY } : null;
         for (let i = 0; i < rawImgDatas.length; i++) {
-          const shObj = bsBuildIsoShadowCanvasFromImageData(rawImgDatas[i].data, cw, ch, isFlyMode, userShadOffY, unionBox, userShadOffX);
+          const shObj = customIsoShList.length
+            ? { canvas: customIsoShList[i % customIsoShList.length], sdx: 0, sdy: 0 }
+            : bsBuildIsoShadowCanvasFromImageData(rawImgDatas[i].data, cw, ch, isFlyMode, userShadOffY, unionBox, userShadOffX);
           decodedFrames.push({ cw, ch, url: frameUrls[i], shadow: shObj, duration: durations[i] });
         }
       } catch (e) {
@@ -2690,7 +2933,7 @@
   let bsIsoShadowType = "ground";
 
   window.bsSetIsoShadowMode = function (mode, offsetVal = 0) {
-    bsIsoShadowType = (mode === "fly") ? "fly" : "ground";
+    bsIsoShadowType = (mode === "fly" || mode === "custom") ? mode : "ground";
     const inpX = document.getElementById("bsIsoShadowOffX");
     const inpY = document.getElementById("bsIsoShadowOffY");
     if (inpX) inpX.value = 0;
@@ -2701,16 +2944,23 @@
   let bsIsoShadDebounce = null;
   window.bsOnIsoShadowOffsetChange = function () {
     const isFly = (bsIsoShadowType === "fly");
+    const isCustom = (bsIsoShadowType === "custom");
     const bG = document.getElementById("bsBtnIsoShadGround");
     const bF = document.getElementById("bsBtnIsoShadFly");
+    const bC = document.getElementById("bsBtnIsoShadCustom");
     if (bG) {
-      bG.style.borderColor = !isFly ? "#48c9b0" : "#3f3f55";
-      bG.style.color = !isFly ? "#48c9b0" : "#fff";
+      bG.style.borderColor = (!isFly && !isCustom) ? "#48c9b0" : "#3f3f55";
+      bG.style.color = (!isFly && !isCustom) ? "#48c9b0" : "#fff";
     }
     if (bF) {
       bF.style.borderColor = isFly ? "#48c9b0" : "#3f3f55";
       bF.style.color = isFly ? "#48c9b0" : "#fff";
     }
+    if (bC) {
+      bC.style.borderColor = isCustom ? "#48c9b0" : "#3f3f55";
+      bC.style.color = isCustom ? "#48c9b0" : "#fff";
+    }
+    if (typeof bsRenderIso2DSlots === "function") bsRenderIso2DSlots();
     if (bsLastIsoPreviewUrl && bsWorkMode === "2d") {
       clearTimeout(bsIsoShadDebounce);
       bsIsoShadDebounce = setTimeout(() => {
@@ -2824,6 +3074,56 @@
     }
   };
 
+  async function bsDecodeCustomShadowFrames(shDataUrl, cw, ch, shOffX, shOffY) {
+    const paintShadowCanvas = (srcImg, w, h) => {
+      const c = document.createElement("canvas");
+      c.width = cw;
+      c.height = ch;
+      const cx = c.getContext("2d");
+      cx.imageSmoothingEnabled = false;
+      cx.drawImage(srcImg, shOffX, shOffY, w, h);
+      const idata = cx.getImageData(0, 0, cw, ch);
+      const d = idata.data;
+      for (let i = 0; i < d.length; i += 4) {
+        const r = d[i], g = d[i + 1], b = d[i + 2], a = d[i + 3];
+        const isKey = (a < 64) || (r > 230 && b > 230 && g < 30);
+        if (isKey) {
+          d[i + 3] = 0;
+        } else {
+          d[i] = 10;
+          d[i + 1] = 12;
+          d[i + 2] = 18;
+          d[i + 3] = 155;
+        }
+      }
+      cx.putImageData(idata, 0, 0);
+      return c;
+    };
+
+    if (typeof window.ImageDecoder !== "undefined" && shDataUrl.startsWith("data:image/gif")) {
+      try {
+        const resp = await fetch(shDataUrl);
+        const buf = await resp.arrayBuffer();
+        const dec = new ImageDecoder({ data: buf, type: "image/gif" });
+        await dec.tracks.ready;
+        const cnt = dec.tracks.selectedTrack.frameCount || 1;
+        const out = [];
+        for (let i = 0; i < cnt; i++) {
+          const res = await dec.decode({ frameIndex: i });
+          out.push(paintShadowCanvas(res.image, res.image.displayWidth || cw, res.image.displayHeight || ch));
+          res.image.close();
+        }
+        if (out.length) return out;
+      } catch (e) {}
+    }
+    return await new Promise((resolve) => {
+      const im = new Image();
+      im.onload = () => resolve([paintShadowCanvas(im, im.naturalWidth || cw, im.naturalHeight || ch)]);
+      im.onerror = () => resolve([]);
+      im.src = shDataUrl;
+    });
+  }
+
   async function bsShow2DDataUrl(key, dataUrl, fileName) {
     if (typeof window.bsClearActive3D === "function") window.bsClearActive3D();
     bsStopIsoShadowLoop();
@@ -2874,6 +3174,9 @@
       const sctx = shCvs.getContext("2d");
       sctx.clearRect(0, 0, 800, 600);
 
+      const customShUrl = (bsBatCustomShadowMode && bs2DShadowFrames[key]) ? bs2DShadowFrames[key] : "";
+      const customShCanvases = customShUrl ? await bsDecodeCustomShadowFrames(customShUrl, 800, 600, shOffX, shOffY) : [];
+
       let decoded = [];
       if (typeof window.ImageDecoder !== "undefined" && dataUrl.startsWith("data:image/gif")) {
         try {
@@ -2893,9 +3196,12 @@
             tctx.drawImage(res.image, drawX, drawY, drawW, drawH);
             const durMs = Math.max(40, Math.round((res.image.duration || 90000) / 1000));
             res.image.close();
+            const curSh = customShCanvases.length
+              ? customShCanvases[i % customShCanvases.length]
+              : bsBuildBattleShadowCanvasFromSource(tmp, shOffX, shOffY);
             decoded.push({
               url: tmp.toDataURL("image/png"),
-              shCvs: bsBuildBattleShadowCanvasFromSource(tmp, shOffX, shOffY),
+              shCvs: curSh,
               duration: durMs,
             });
           }
@@ -2931,7 +3237,7 @@
           tctx.imageSmoothingEnabled = false;
           tctx.drawImage(probe, drawX, drawY, drawW, drawH);
           if (animImg) animImg.src = tmp.toDataURL("image/png");
-          const oneSh = bsBuildBattleShadowCanvasFromSource(tmp, shOffX, shOffY);
+          const oneSh = customShCanvases.length ? customShCanvases[0] : bsBuildBattleShadowCanvasFromSource(tmp, shOffX, shOffY);
           sctx.clearRect(0, 0, 800, 600);
           sctx.drawImage(oneSh, 0, 0);
         };
@@ -2976,6 +3282,7 @@
         body: JSON.stringify({
           target_uid: uid,
           slots_2d: bs2DSlotFrames,
+          custom_shadows_2d: bsBatCustomShadowMode ? bs2DShadowFrames : {},
           transforms_2d: bs2DSlotTransforms,
           shadow_off_x: Number(document.getElementById("bsBatShadowOffX")?.value) || 0,
           shadow_off_y: Number(document.getElementById("bsBatShadowOffY")?.value) || 0,
@@ -3025,6 +3332,28 @@
     MOVE_0: "", MOVE_1: "", MOVE_2: "", MOVE_3: "", MOVE_4: "", MOVE_5: "", MOVE_6: "", MOVE_7: "",
   };
   const bsIso2DSlotNames = {};
+  const bsIso2DShadowFrames = {
+    STOP_0: "", STOP_1: "", STOP_2: "", STOP_3: "", STOP_4: "", STOP_5: "", STOP_6: "", STOP_7: "",
+    MOVE_0: "", MOVE_1: "", MOVE_2: "", MOVE_3: "", MOVE_4: "", MOVE_5: "", MOVE_6: "", MOVE_7: "",
+  };
+  const bsIso2DShadowNames = {};
+
+  window.bsLoadIso2DShadowSlot = async function (act, dirIdx, fileObj) {
+    if (!fileObj) return;
+    const key = `${act}_${dirIdx}`;
+    const b64 = await new Promise((res) => {
+      const r = new FileReader();
+      r.onload = () => res(r.result);
+      r.readAsDataURL(fileObj);
+    });
+    bsIso2DShadowFrames[key] = b64;
+    bsIso2DShadowNames[key] = fileObj.name || `${key}_SHAD.gif`;
+    bsRenderIso2DSlots();
+    if (bsIso2DSlotFrames[key]) {
+      bsRenderIsoShadowPreview(bsIso2DSlotFrames[key], key);
+    }
+    bsSetStatus(`🌑 Загружена своя тень ГК для ${key}: ${fileObj.name}`);
+  };
 
   function bsUpdateIso2DStatus() {
     const stopCnt = [0, 1, 2, 3, 4, 5, 6, 7].filter(d => Boolean(bsIso2DSlotFrames[`STOP_${d}`])).length;
@@ -3059,6 +3388,23 @@
         <button type="button" id="${eyeId}" class="${isEyeActive ? "bs-eye-active-iso" : ""}" onclick="bsPreviewIso2DSlot('${bsCurrentIso2DTab}', ${d})" title="Показать на холсте">👁️</button>
       `;
       box.appendChild(row);
+      if (bsIsoShadowType === "custom") {
+        const shLoaded = Boolean(bsIso2DShadowFrames[key]);
+        const shName = bsIso2DShadowNames[key] || (shLoaded ? `${key}_SHAD.gif` : "Не выбран (авто)");
+        const shRow = document.createElement("div");
+        shRow.className = "bs-row";
+        shRow.style.paddingLeft = "14px";
+        shRow.innerHTML = `
+          <label style="min-width:94px; font-size:10px; color:${shLoaded ? "#58d68d" : "#7f9c96"};">${shLoaded ? "✅ " : "↳ "}🌑 Тень:</label>
+          <label class="bs-slot-dropzone" style="flex:1; min-width:0; display:flex; align-items:center; gap:5px; background:#1b2421; border:1px solid ${shLoaded ? "#3c6e63" : "#2e3d39"}; border-radius:4px; padding:2px 6px; cursor:pointer; font-size:10px; color:${shLoaded ? "#a3e4d7" : "#7f9c96"};" title="${shName} (перетащите .gif/.png тени)">
+            <span style="background:#2b3d37; color:#fff; padding:1px 4px; border-radius:3px; flex-shrink:0;">📁</span>
+            <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${shName}</span>
+            <input type="file" accept=".gif,.png" style="display:none;" onchange="bsLoadIso2DShadowSlot('${bsCurrentIso2DTab}', ${d}, this.files[0])">
+          </label>
+          ${shLoaded ? `<button type="button" style="padding:1px 5px; font-size:10px; color:#ff7675;" onclick="bsIso2DShadowFrames['${key}']=''; delete bsIso2DShadowNames['${key}']; bsRenderIso2DSlots(); bsOnIsoShadowOffsetChange();" title="Очистить свою тень">×</button>` : ""}
+        `;
+        box.appendChild(shRow);
+      }
     }
   }
 
@@ -3179,6 +3525,7 @@
         body: JSON.stringify({
           target_uid: uid,
           iso_2d: bsIso2DSlotFrames,
+          custom_iso_shadows_2d: bsIsoShadowType === "custom" ? bsIso2DShadowFrames : {},
           iso_transforms_2d: bsIso2DSlotTransforms,
           shadow_type: bsIsoShadowType,
           shadow_offset_x: Number(document.getElementById("bsIsoShadowOffX")?.value) || 0,
@@ -4164,8 +4511,10 @@
     if (lbl3D) lbl3D.textContent = `${meta.short} (${meta.degTxt})`;
     const lbl2D = document.getElementById("bsIsoKnob2DLabel");
     if (lbl2D) lbl2D.textContent = meta.short;
+    const lblEff = document.getElementById("bsIsoKnobEffLabel");
+    if (lblEff) lblEff.textContent = meta.short;
 
-    ["bsIsoKnob3D", "bsIsoKnob2D"].forEach((elId) => {
+    ["bsIsoKnob3D", "bsIsoKnob2D", "bsIsoKnobEff"].forEach((elId) => {
       const box = document.getElementById(elId);
       if (!box) return;
       const accent = elId === "bsIsoKnob2D" ? "#f39c12" : "#00ffcc";
@@ -4185,6 +4534,12 @@
     });
 
     if (triggerPreview) {
+      if (bsEffDomain === "iso") {
+        bsEffIsoDir = d;
+        bsEffTrackerState.frameIdx = 0;
+        if (typeof bsRenderDonorLayersList === "function") bsRenderDonorLayersList();
+        if (typeof bsRenderEffectOverlays === "function") bsRenderEffectOverlays();
+      }
       if (bsWorkMode === "3d" && typeof window.bsSetIsoDirPreview === "function") {
         window.bsSetIsoDirPreview(d);
       } else if (bsWorkMode === "2d" && typeof window.bsPreviewIso2DSlot === "function") {
@@ -4201,7 +4556,7 @@
   };
 
   function bsInitIsoDirectionKnobs() {
-    ["bsIsoKnob3D", "bsIsoKnob2D"].forEach((elId) => {
+    ["bsIsoKnob3D", "bsIsoKnob2D", "bsIsoKnobEff"].forEach((elId) => {
       const box = document.getElementById(elId);
       if (!box) return;
       const accent = elId === "bsIsoKnob2D" ? "#f39c12" : "#00ffcc";
@@ -5501,6 +5856,76 @@
     let activeIsoSlot = null;
     let isoPreviewDir = 0;
     let fbxClock = new THREE.Clock();
+    let fbxPreviewElapsed = 0;
+
+    const slotTiming = {
+      STIL: { stretch: 1.0, pingPong: false, trimStart: 0, trimEnd: 100 },
+      ATKA: { stretch: 1.0, pingPong: false, trimStart: 0, trimEnd: 100 },
+      HITA: { stretch: 1.0, pingPong: false, trimStart: 0, trimEnd: 100 },
+      STOP: { stretch: 1.0, pingPong: false, trimStart: 0, trimEnd: 100 },
+      MOVE: { stretch: 1.0, pingPong: false, trimStart: 0, trimEnd: 100 },
+    };
+
+    function bsCalcSlotFrameCount(slotKey) {
+      const isIso = slotKey === "STOP" || slotKey === "MOVE";
+      const baseF = isIso ? 10 : 16;
+      const cfg = slotTiming[slotKey] || { stretch: 1.0, pingPong: false, trimStart: 0, trimEnd: 100 };
+      const trimRatio = Math.max(0.05, (cfg.trimEnd - cfg.trimStart) / 100);
+      const ppMult = cfg.pingPong ? 2 : 1;
+      return Math.max(1, Math.round(baseF * trimRatio * cfg.stretch * ppMult));
+    }
+
+    function bsEval3DSlotTime(rawElapsed, dur, slotKey) {
+      const cfg = slotTiming[slotKey] || { pingPong: false, trimStart: 0, trimEnd: 100 };
+      const safeDur = Math.max(0.01, dur || 1.0);
+      const t0 = (Math.max(0, Math.min(95, cfg.trimStart)) / 100) * safeDur;
+      const t1 = (Math.max(cfg.trimStart + 5, Math.min(100, cfg.trimEnd)) / 100) * safeDur;
+      const span = Math.max(0.01, t1 - t0);
+      if (!cfg.pingPong) return t0 + (rawElapsed % span);
+      const cycle = span * 2.0;
+      const phase = rawElapsed % cycle;
+      return phase <= span ? (t0 + phase) : (t1 - (phase - span));
+    }
+
+    function bsRefreshTimingUI(domain) {
+      const isIso = domain === "iso";
+      const key = isIso ? (activeIsoSlot || "STOP") : (activeSlot || "STIL");
+      const cfg = slotTiming[key];
+      if (!cfg) return;
+      const p = isIso ? "bs3DIso" : "bs3DBat";
+      const tag = document.getElementById(`${p}SlotTag`);
+      const stInp = document.getElementById(`${p}Stretch`);
+      const stVal = document.getElementById(`${p}StretchVal`);
+      const fOut = document.getElementById(`${p}FramesOut`);
+      const ppInp = document.getElementById(`${p}PingPong`);
+      const tsInp = document.getElementById(`${p}TrimStart`);
+      const teInp = document.getElementById(`${p}TrimEnd`);
+      const tVal = document.getElementById(`${p}TrimVal`);
+      if (tag) tag.textContent = key;
+      if (stInp) stInp.value = String(cfg.stretch);
+      if (stVal) stVal.textContent = Number(cfg.stretch).toFixed(2);
+      if (fOut) fOut.textContent = String(bsCalcSlotFrameCount(key));
+      if (ppInp) ppInp.checked = Boolean(cfg.pingPong);
+      if (tsInp) tsInp.value = String(cfg.trimStart);
+      if (teInp) teInp.value = String(cfg.trimEnd);
+      if (tVal) tVal.textContent = `${cfg.trimStart}% – ${cfg.trimEnd}%`;
+    }
+
+    window.bsSaveActive3DSlotTiming = function (domain) {
+      const isIso = domain === "iso";
+      const key = isIso ? (activeIsoSlot || "STOP") : (activeSlot || "STIL");
+      const cfg = slotTiming[key];
+      if (!cfg) return;
+      const p = isIso ? "bs3DIso" : "bs3DBat";
+      cfg.stretch = Number(document.getElementById(`${p}Stretch`)?.value) || 1.0;
+      cfg.pingPong = Boolean(document.getElementById(`${p}PingPong`)?.checked);
+      let t0 = Number(document.getElementById(`${p}TrimStart`)?.value) || 0;
+      let t1 = Number(document.getElementById(`${p}TrimEnd`)?.value) || 100;
+      if (t0 > t1 - 5) t0 = Math.max(0, t1 - 5);
+      cfg.trimStart = t0;
+      cfg.trimEnd = t1;
+      bsRefreshTimingUI(domain);
+    };
 
     window.bsHasActiveIso = () => Boolean(activeIsoSlot);
     window.bsClearActive3D = () => {
@@ -5738,6 +6163,7 @@
       document.getElementById("bsAnimFrame").style.display = "none";
       fbxCanvas.style.display = "block";
       bsHighlightStageEyeBtn(`bsEye3D_${slotName}`, false);
+      bsRefreshTimingUI("battle");
       bsRepositionOnly();
       bsSetStatus(`👁️ 3D-предпросмотр боевого слота: ${slotName}`);
     };
@@ -5806,6 +6232,7 @@
       document.getElementById("bsAnimFrame").style.display = "none";
       fbxCanvas.style.display = "block";
       bsHighlightStageEyeBtn(`bsEye3D_${target}`, true);
+      bsRefreshTimingUI("iso");
       bsUpdateFbxTransform();
       bsRepositionOnly();
       bsSetStatus(`🗺️ 3D-предпросмотр глобальной карты: ${target} (направление ${isoPreviewDir} из 0..7)`);
@@ -5932,13 +6359,16 @@
       const sunX = (sideCode === "A00") ? -0.35 : 0.35;
       const sunZ = -0.28;
 
-      const userMax = Math.max(1, Math.min(20, Number(document.getElementById("bsMaxFrames")?.value) || 16));
-      const nFrames = numFramesOverride || userMax;
+      const cfg = slotTiming[slotName] || { stretch: 1.0, pingPong: false, trimStart: 0, trimEnd: 100 };
+      const nFrames = numFramesOverride || bsCalcSlotFrameCount(slotName);
+      const span = Math.max(0.01, ((cfg.trimEnd - cfg.trimStart) / 100) * dur);
+      const totalSpan = cfg.pingPong ? span * 2.0 : span;
       const frames = [];
       const shadowFrames = [];
       for (let i = 0; i < nFrames; i++) {
         if (mx) {
-          const t = (i / nFrames) * dur;
+          const progress = nFrames > 1 ? (i / nFrames) : 0;
+          const t = bsEval3DSlotTime(progress * totalSpan, dur, slotName);
           if (typeof mx.setTime === "function") {
             mx.setTime(t);
           } else {
@@ -6058,7 +6488,10 @@
         camera.position.set(0, Math.sin(radTilt) * 420, Math.cos(radTilt) * 420);
         camera.lookAt(0, 0, 0);
 
-        const nFrames = Math.max(8, Math.min(16, Number(document.getElementById("bsIsoMaxFrames")?.value) || 10));
+        const isoCfg = slotTiming[act] || { stretch: 1.0, pingPong: false, trimStart: 0, trimEnd: 100 };
+        const nFrames = bsCalcSlotFrameCount(act);
+        const isoSpan = Math.max(0.01, ((isoCfg.trimEnd - isoCfg.trimStart) / 100) * dur);
+        const isoTotal = isoCfg.pingPong ? isoSpan * 2.0 : isoSpan;
         for (let d = 0; d < 8; d++) {
           bsSetStatus(`⏳ Рендерим карту ${act} + 3D-тень — направление ${d}/7...`);
           m.rotation.order = "YXZ";
@@ -6069,7 +6502,8 @@
           const shFrames = [];
           for (let i = 0; i < nFrames; i++) {
             if (mx) {
-              const t = (dur * i) / nFrames;
+              const progress = nFrames > 1 ? (i / nFrames) : 0;
+              const t = bsEval3DSlotTime(progress * isoTotal, dur, act);
               if (typeof mx.setTime === "function") {
                 mx.setTime(t);
               } else {
@@ -6128,7 +6562,19 @@
       const curM = (activeSlot && slotModels[activeSlot]) ? slotModels[activeSlot] : ((activeIsoSlot && isoModels[activeIsoSlot]) ? isoModels[activeIsoSlot] : null);
       const curMx = (activeSlot && slotMixers[activeSlot]) ? slotMixers[activeSlot] : ((activeIsoSlot && isoMixers[activeIsoSlot]) ? isoMixers[activeIsoSlot] : null);
       if (curM) {
-        if (curMx) curMx.update(dt);
+        const curKey = activeSlot || activeIsoSlot || "STIL";
+        const curDur = activeSlot ? slotDurations[activeSlot] : isoDurations[activeIsoSlot];
+        const curCfg = slotTiming[curKey] || { stretch: 1.0 };
+        fbxPreviewElapsed += dt / Math.max(0.1, curCfg.stretch);
+        const previewT = bsEval3DSlotTime(fbxPreviewElapsed, curDur, curKey);
+        if (curMx) {
+          if (typeof curMx.setTime === "function") {
+            curMx.setTime(previewT);
+          } else {
+            curMx._actions.forEach(a => { a.time = previewT; });
+            curMx.update(0);
+          }
+        }
         if (activeIsoSlot === "MOVE" && curM.userData.rootBone && curM.userData.rootInitPos) {
           curM.userData.rootBone.position.x = curM.userData.rootInitPos.x;
           curM.userData.rootBone.position.z = curM.userData.rootInitPos.z;

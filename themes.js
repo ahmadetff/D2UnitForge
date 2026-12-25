@@ -1,5 +1,6 @@
 (function () {
   const STORAGE_KEY = "d2uf_ui_theme_v1";
+  const SNOW_STORAGE_KEY = "d2uf_ui_snow_v1";
 
   const THEMES = {
     empire: {
@@ -115,6 +116,7 @@ function buildThemeCss(t) {
         color: var(--d2-text-main) !important;
         background-image: radial-gradient(circle at center, var(--d2-bg-radial) 0%, var(--d2-bg-deep) 100%) !important;
       }
+      .carousel-container { position: relative !important; z-index: 2 !important; }
       .card.active { filter: grayscale(0%) brightness(1) drop-shadow(0 0 25px rgba(var(--d2-accent-rgb), 0.55)) !important; }
       .card.active .name, .create-plus, .create-label, #det-name, .details-right h1, .dyn-bonus, .u-edit-num, .busy-header { color: var(--d2-accent) !important; }
       .card.create-card { background: rgba(var(--d2-accent-rgb), 0.05) !important; border-color: var(--d2-border-dim) !important; }
@@ -168,7 +170,7 @@ function buildThemeCss(t) {
       fetch("/api/ui_theme", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ theme: key }),
+        body: JSON.stringify({ theme: key, snow: isSnowEnabled() }),
       }).catch(() => {});
     }
   }
@@ -189,13 +191,17 @@ function buildThemeCss(t) {
     box.id = "d2uf-theme-box";
     box.className = "drawer-section";
     box.innerHTML = `
-      <div style="display:flex; flex-direction:column; gap:5px; width:100%;">
+      <div style="display:flex; flex-direction:column; gap:6px; width:100%; background:var(--d2-card-bg); border:1px solid var(--d2-border-dim); border-radius:7px; padding:7px 8px; box-sizing:border-box;">
         <span style="font-size:0.8em; color:var(--d2-text-muted); font-weight:600;">🎨 Тема оформления</span>
         <select id="d2uf-theme-select" class="drawer-btn" style="width:100%; cursor:pointer; padding:0 8px;" title="Выбрать цветовую тему интерфейса">
           ${Object.entries(THEMES)
             .map(([k, v]) => `<option value="${k}" ${k === savedKey ? "selected" : ""}>${v.name}</option>`)
             .join("")}
         </select>
+        <label style="display:flex; align-items:center; justify-content:space-between; font-size:0.82em; color:var(--d2-text-main); cursor:pointer; user-select:none; padding:2px 2px 0; border-top:1px solid var(--d2-border-dim);" title="Включить или выключить падающий снег на фоне главного экрана">
+          <span>❄️ Снег на фоне</span>
+          <input type="checkbox" id="d2uf-snow-toggle" ${isSnowEnabled() ? "checked" : ""} style="accent-color:var(--d2-accent); width:15px; height:15px; cursor:pointer; margin:0;">
+        </label>
       </div>
     `;
 
@@ -210,9 +216,98 @@ function buildThemeCss(t) {
     if (sel) {
       sel.addEventListener("change", (e) => applyTheme(e.target.value, true));
     }
+    const snowChk = document.getElementById("d2uf-snow-toggle");
+    if (snowChk) {
+      snowChk.addEventListener("change", (e) => setSnowEnabled(e.target.checked));
+    }
+  }
+
+  let snowRafId = 0;
+  let snowFlakes = [];
+
+  function isSnowEnabled() {
+    try {
+      return localStorage.getItem(SNOW_STORAGE_KEY) !== "0";
+    } catch (e) {
+      return true;
+    }
+  }
+
+  function stopSnow() {
+    if (snowRafId) {
+      cancelAnimationFrame(snowRafId);
+      snowRafId = 0;
+    }
+    const oldCanvas = document.getElementById("d2uf-snow-canvas");
+    if (oldCanvas) oldCanvas.remove();
+  }
+
+  function startSnow() {
+    stopSnow();
+    const canvas = document.createElement("canvas");
+    canvas.id = "d2uf-snow-canvas";
+    canvas.style.cssText = "position:fixed; inset:0; width:100vw; height:100vh; pointer-events:none; z-index:0;";
+    document.body.prepend(canvas);
+
+    const ctx = canvas.getContext("2d");
+    const resize = () => {
+      canvas.width = window.innerWidth;
+      canvas.height = window.innerHeight;
+    };
+    resize();
+    window.addEventListener("resize", resize);
+
+    snowFlakes = Array.from({ length: 75 }, () => ({
+      x: Math.random() * canvas.width,
+      y: Math.random() * canvas.height,
+      r: 1.2 + Math.random() * 2.4,
+      vy: 0.45 + Math.random() * 1.15,
+      vx: (Math.random() - 0.5) * 0.45,
+      alpha: 0.14 + Math.random() * 0.24,
+      phase: Math.random() * Math.PI * 2,
+    }));
+
+    const tick = () => {
+      if (!document.getElementById("d2uf-snow-canvas")) return;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      for (const f of snowFlakes) {
+        f.phase += 0.015;
+        f.x += f.vx + Math.sin(f.phase) * 0.35;
+        f.y += f.vy;
+        if (f.y > canvas.height + 6) { f.y = -6; f.x = Math.random() * canvas.width; }
+        if (f.x > canvas.width + 6) f.x = -6;
+        if (f.x < -6) f.x = canvas.width + 6;
+        ctx.fillStyle = `rgba(255, 255, 255, ${f.alpha})`;
+        ctx.beginPath();
+        ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      snowRafId = requestAnimationFrame(tick);
+    };
+    snowRafId = requestAnimationFrame(tick);
+  }
+
+  function setSnowEnabled(enabled, persistToServer = true) {
+    const flag = Boolean(enabled);
+    try {
+      localStorage.setItem(SNOW_STORAGE_KEY, flag ? "1" : "0");
+    } catch (e) {}
+    const chk = document.getElementById("d2uf-snow-toggle");
+    if (chk && chk.checked !== flag) chk.checked = flag;
+    if (flag) startSnow();
+    else stopSnow();
+    if (persistToServer) {
+      const curTheme = document.documentElement.dataset.d2Theme || "empire";
+      fetch("/api/ui_theme", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ theme: curTheme, snow: flag }),
+      }).catch(() => {});
+    }
   }
 
   window.setD2UnitForgeTheme = (k) => applyTheme(k, true);
+  window.setD2UnitForgeSnow = (v) => setSnowEnabled(v);
 
   const initialTheme = (() => {
     try {
@@ -232,6 +327,9 @@ function buildThemeCss(t) {
         const savedData = await savedResp.json();
         if (savedData && savedData.theme && THEMES[savedData.theme]) {
           targetKey = savedData.theme;
+        }
+        if (savedData && typeof savedData.snow === "boolean") {
+          setSnowEnabled(savedData.snow, false);
         }
       }
     } catch (e) {}
@@ -263,9 +361,11 @@ function buildThemeCss(t) {
     document.addEventListener("DOMContentLoaded", () => {
       injectThemeSelectorIntoDrawer();
       syncPalettesFromEventsFf();
+      if (isSnowEnabled()) startSnow();
     });
   } else {
     injectThemeSelectorIntoDrawer();
     syncPalettesFromEventsFf();
+    if (isSnowEnabled()) startSnow();
   }
 })();

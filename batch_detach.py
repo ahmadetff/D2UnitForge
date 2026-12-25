@@ -479,8 +479,46 @@ def run_detach_all_base_units(game_dir: str, dry_run: bool = False):
     if faces_ff:
         fc_tasks = [t for t in tasks if t["face"] and t["face"] != t["uid"]]
         cnt = sum(faces_ff.clone_unit(t["face"], t["uid"]) for t in fc_tasks)
+
+        # Докопируем недостающие суффиксы и исправляем 1-клеточные FACE.PNG у 2-клеточных юнитов (как G000UU6012)
+        import io
+        from PIL import Image
+        partial_cnt = 0
+        all_face_items = list(faces_ff.files.items())
+        for t in tasks:
+            t_uid = t["uid"].upper()
+            if not any(fn.startswith(t_uid) for fn in faces_ff.files):
+                continue
+            is_two_cell = (int(unit_by_id[t_uid].get("SIZE_SMALL") or 0) == 0)
+            cur_face_fn = f"{t_uid}FACE.PNG"
+            bad_1cell_face = False
+            if is_two_cell and cur_face_fn in faces_ff.files:
+                cfid = faces_ff.files[cur_face_fn]
+                crec = faces_ff.active_records.get(cfid)
+                if crec:
+                    cw, _ = Image.open(io.BytesIO(bytes(crec["raw_block"][:crec["size"]]))).size
+                    if cw < 120:
+                        bad_1cell_face = True
+            for cand in t["chain"]:
+                c_uid = cand.upper()
+                if c_uid == t_uid:
+                    continue
+                for fn, fid in all_face_items:
+                    if fn.startswith(c_uid) and fid in faces_ff.active_records:
+                        new_fn = t_uid + fn[len(c_uid):]
+                        if new_fn not in faces_ff.files:
+                            faces_ff.files[new_fn] = fid
+                            partial_cnt += 1
+                        elif bad_1cell_face and new_fn == cur_face_fn:
+                            drec = faces_ff.active_records[fid]
+                            dw, _ = Image.open(io.BytesIO(bytes(drec["raw_block"][:drec["size"]]))).size
+                            if dw >= 120:
+                                faces_ff.files[new_fn] = fid
+                                bad_1cell_face = False
+                                partial_cnt += 1
+
         _save_ff_clean(faces_ff, faces_path)
-        print(f"[Faces.ff] Склонировано: {cnt}")
+        print(f"[Faces.ff] Склонировано: {cnt}, докопировано недостающих суффиксов: {partial_cnt}")
     def _batch_clone_anim_strict(ff: cue.GraphicsFfHandler, pairs: list[tuple[str, str]]) -> int:
         if not pairs:
             return 0

@@ -417,6 +417,8 @@
     "ELF": "G000RR0005"
   };
   let activeEditBuilding = null;
+  let activeInfoIconB64 = "";
+  let bisTargetMode = "slot";
   let activeTargetUid = "";
   let activeTargetLevel = 1;
   let activeTargetIsSmall = true;
@@ -429,8 +431,17 @@
     const descEl = document.getElementById('info-desc');
     const editBtn = document.getElementById('info-edit-btn');
 
+    const iconEl = document.getElementById('info-icon');
     if (isEditing) {
+      activeInfoIconB64 = '';
       editBtn.style.display = 'none';
+      if (iconEl) {
+        iconEl.style.display = 'block';
+        iconEl.style.cursor = 'pointer';
+        iconEl.style.borderColor = '#f1c40f';
+        iconEl.title = 'Нажмите, чтобы заменить иконку здания (bld_frame)';
+        iconEl.onclick = () => openBldIconStudio('info');
+      }
       const safeTitle = (activeEditBuilding.title || '').replace(/"/g, '&quot;');
       titleEl.innerHTML = `<input type="text" id="edit-bld-title" class="edit-input" value="${safeTitle}" placeholder="Название постройки">`;
       descEl.innerHTML = `
@@ -442,7 +453,16 @@
       `;
       document.getElementById('edit-bld-title').focus();
     } else {
+      activeInfoIconB64 = '';
       editBtn.style.display = 'block';
+      if (iconEl) {
+        iconEl.style.cursor = 'default';
+        iconEl.style.borderColor = '#555';
+        iconEl.removeAttribute('title');
+        iconEl.onclick = null;
+        if (activeEditBuilding.icon) iconEl.src = activeEditBuilding.icon;
+        else iconEl.style.display = 'none';
+      }
       const goldTxt = activeEditBuilding.gold > 0 ? ` — ${activeEditBuilding.gold} золота` : '';
       titleEl.innerText = `${activeEditBuilding.title} (Ур. ${activeEditBuilding.level}${goldTxt})`;
       descEl.innerText = activeEditBuilding.desc || activeEditBuilding.bid;
@@ -462,7 +482,12 @@
       const resp = await fetch('/api/edit_building_text', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ bid: activeEditBuilding.bid, title: newTitle, desc: newDesc })
+        body: JSON.stringify({
+          bid: activeEditBuilding.bid,
+          title: newTitle,
+          desc: newDesc,
+          icon_b64: activeInfoIconB64 || ''
+        })
       });
       const res = await resp.json();
       if (!res.ok) {
@@ -832,7 +857,7 @@
     renderGameBuildTree();
   }
 
-  let setupSlotIdx = -1, setupSelectedIcon = '', setupSelectedUnit = '', setupUnitAllRaces = false, setupSlotIsSmall = true, setupSizeLocked = false;
+  let setupSlotIdx = -1, setupSelectedIcon = '', setupCustomIconB64 = '', setupSelectedUnit = '', setupUnitAllRaces = false, setupSlotIsSmall = true, setupSizeLocked = false;
 
   function resolveSlotExpectedSize(branch, sl) {
     const allUnits = Object.values(DATA._soldiers || {}).flat();
@@ -867,6 +892,8 @@
     const cleanDonor = String(sl.donor_icon || '').split('$')[0].toUpperCase();
     const cleanBid = String(sl.build_id || '').split('$')[0].toUpperCase();
     setupSelectedIcon = cleanDonor || (/^G000BB\d{4}$/.test(cleanBid) ? cleanBid : (allBldIcons[0] || 'G000BB0001'));
+    setupCustomIconB64 = sl.custom_icon_b64 || '';
+    if (setupCustomIconB64) setupSelectedIcon = '__CUSTOM__';
     setupSelectedUnit = (sl.unit_id || '').toUpperCase();
     setupUnitAllRaces = false;
     const sizeInfo = resolveSlotExpectedSize(branch, sl);
@@ -902,10 +929,14 @@
 
   function renderSlotIconGrid() {
     const allIcons = getAvailableBldIconKeys();
-    document.getElementById('slot-icon-grid').innerHTML = allIcons.map(icKey => {
-      const sel = (icKey === setupSelectedIcon);
+    const customTile = setupCustomIconB64
+      ? `<div onclick="setupSelectedIcon='__CUSTOM__'; renderSlotIconGrid();" title="Своя иконка (bld_frame)" style="border:2px solid ${setupSelectedIcon === '__CUSTOM__' ? '#f1c40f' : '#2ecc71'}; border-radius:4px; overflow:hidden; cursor:pointer; background:#000; height:58px; display:flex; align-items:center; justify-content:center; padding:2px; box-sizing:border-box;"><img src="${setupCustomIconB64}" style="max-width:100%; max-height:100%; object-fit:contain; display:block;"></div>`
+      : '';
+    const stdTiles = allIcons.map(icKey => {
+      const sel = (setupSelectedIcon !== '__CUSTOM__' && icKey === setupSelectedIcon);
       return `<div onclick="setupSelectedIcon='${icKey}'; renderSlotIconGrid();" title="${icKey}" style="border:2px solid ${sel ? '#f1c40f' : '#2b2b36'}; border-radius:4px; overflow:hidden; cursor:pointer; background:#000; height:58px; display:flex; align-items:center; justify-content:center; padding:2px; box-sizing:border-box;"><img src="/api/bld_icon/${icKey}" style="max-width:100%; max-height:100%; object-fit:contain; display:block;"></div>`;
     }).join('');
+    document.getElementById('slot-icon-grid').innerHTML = customTile + stdTiles;
   }
 
   function toggleSlotUnitScope() {
@@ -980,7 +1011,14 @@
     sl.gold = Math.max(0, Math.min(9999, Number(document.getElementById('slot-setup-gold').value) || 0));
     sl.desc = document.getElementById('slot-setup-desc').value.trim();
     sl.unit_id = setupSelectedUnit;
-    if (setupSelectedIcon) { sl.donor_icon = setupSelectedIcon; sl.icon = `/api/bld_icon/${setupSelectedIcon}`; }
+    if (setupSelectedIcon === '__CUSTOM__' && setupCustomIconB64) {
+      sl.custom_icon_b64 = setupCustomIconB64;
+      sl.icon = setupCustomIconB64;
+    } else if (setupSelectedIcon && setupSelectedIcon !== '__CUSTOM__') {
+      sl.custom_icon_b64 = '';
+      sl.donor_icon = setupSelectedIcon;
+      sl.icon = `/api/bld_icon/${setupSelectedIcon}`;
+    }
     closeSlotSetupModal();
     renderGameBuildTree();
   }
@@ -1519,7 +1557,10 @@ document.addEventListener('contextmenu', (e) => {
       </div>
       <div style="display:grid; grid-template-columns: 1fr 1fr; gap:12px; overflow-y:auto; padding-right:4px;">
         <div style="display:flex; flex-direction:column; gap:8px;">
-          <label style="font-size:0.78em; color:#aaa;">1. Выберите иконку здания (IconBld.ff):</label>
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+            <label style="font-size:0.78em; color:#aaa;">1. Иконка здания (IconBld.ff):</label>
+            <button type="button" onclick="openBldIconStudio()" style="padding:3px 8px; font-size:0.72em; border-color:#f1c40f; color:#f1c40f;">➕ Своя иконка</button>
+          </div>
           <div id="slot-icon-grid" style="display:grid; grid-template-columns:repeat(5, 1fr); gap:6px; max-height:210px; overflow-y:auto; background:#0d0d12; border:1px solid #2e2e3a; border-radius:6px; padding:6px;"></div>
           <label style="font-size:0.78em; color:#aaa;">Название постройки:</label>
           <input type="text" id="slot-setup-name" class="edit-input" style="text-align:left;" placeholder="Например: Орден Паладинов">
@@ -1559,5 +1600,183 @@ document.addEventListener('contextmenu', (e) => {
     </div>
   </div>
 
+  <div class="picker-overlay" id="bld-icon-studio-modal" style="z-index: 100004;" onclick="if(event.target===this) closeBldIconStudio()">
+    <div class="picker-card" style="width: 460px;">
+      <div class="picker-header">
+        <h3>🖼 Своя иконка постройки (bld_frame)</h3>
+        <button class="info-close-btn" style="position:static;" onclick="closeBldIconStudio()">✕</button>
+      </div>
+      <input type="file" id="bis-file" accept="image/*" class="edit-input" style="text-align:left; font-weight:normal;">
+      <div style="display:flex; justify-content:center; padding:8px; background:#0d0d12; border:1px solid #2e2e3a; border-radius:6px;">
+        <canvas id="bis-canv" width="77" height="74" style="width:231px; height:222px; image-rendering:pixelated; border:1px solid #f1c40f; cursor:grab; background:#000;"></canvas>
+      </div>
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:6px 12px; font-size:0.78em; color:#bbb;">
+        <label>Масштаб: <input type="range" id="bis-zoom" min="1" max="400" step="1" value="100" style="width:100%;"></label>
+        <label>Яркость: <input type="range" id="bis-br" min="50" max="180" value="100" style="width:100%;"></label>
+        <label>Контраст: <input type="range" id="bis-ct" min="50" max="180" value="100" style="width:100%;"></label>
+        <label>Насыщ.: <input type="range" id="bis-sat" min="0" max="200" value="100" style="width:100%;"></label>
+      </div>
+      <div style="display:flex; justify-content:space-between; gap:8px;">
+        <button type="button" onclick="bisReset()">↺ Сброс</button>
+        <button type="button" onclick="bisApply()" style="border-color:#2ecc71; color:#2ecc71;">✔ Применить иконку</button>
+      </div>
+    </div>
+  </div>
+  <script>
+    let bisArt = null, bisFrame = null, bisMask = null, bisBox = null, bisOx = 0, bisOy = 0;
+    function bisBuildMask(fr, w, h) {
+      const c = document.createElement('canvas'); c.width = w; c.height = h;
+      const ctx = c.getContext('2d'); ctx.drawImage(fr, 0, 0, w, h);
+      const d = ctx.getImageData(0, 0, w, h).data, vis = new Uint8Array(w * h);
+      const st = [(h >> 1) * w + (w >> 1)];
+      while (st.length) {
+        const i = st.pop();
+        if (vis[i] || d[i * 4 + 3] > 180) continue;
+        vis[i] = 1;
+        const x = i % w, y = (i / w) | 0;
+        if (x > 0) st.push(i - 1);
+        if (x + 1 < w) st.push(i + 1);
+        if (y > 0) st.push(i - w);
+        if (y + 1 < h) st.push(i + w);
+      }
+      let x0 = w, y0 = h, x1 = 0, y1 = 0, any = false;
+      const out = ctx.createImageData(w, h);
+      for (let i = 0; i < w * h; i++) {
+        if (vis[i]) {
+          any = true;
+          const x = i % w, y = (i / w) | 0;
+          if (x < x0) x0 = x;
+          if (x > x1) x1 = x;
+          if (y < y0) y0 = y;
+          if (y > y1) y1 = y;
+        }
+        out.data[i * 4] = out.data[i * 4 + 1] = out.data[i * 4 + 2] = 255;
+        out.data[i * 4 + 3] = vis[i] ? 255 : 0;
+      }
+      ctx.putImageData(out, 0, 0);
+      bisBox = any ? { x0, y0, w: x1 - x0 + 1, h: y1 - y0 + 1, cx: (x0 + x1) / 2, cy: (y0 + y1) / 2 } : { x0: 0, y0: 0, w, h, cx: w / 2, cy: h / 2 };
+      return c;
+    }
+    function bisDraw() {
+      const c = document.getElementById('bis-canv'), ctx = c.getContext('2d');
+      ctx.clearRect(0, 0, c.width, c.height);
+      if (bisArt) {
+        const z = Number(document.getElementById('bis-zoom').value) / 100;
+        const artC = document.createElement('canvas'); artC.width = c.width; artC.height = c.height;
+        const actx = artC.getContext('2d');
+        actx.fillStyle = '#000';
+        actx.fillRect(0, 0, c.width, c.height);
+        actx.filter = `brightness(${document.getElementById('bis-br').value}%) contrast(${document.getElementById('bis-ct').value}%) saturate(${document.getElementById('bis-sat').value}%)`;
+        const dw = bisArt.width * z, dh = bisArt.height * z;
+        actx.drawImage(bisArt, (c.width - dw) / 2 + bisOx, (c.height - dh) / 2 + bisOy, dw, dh);
+        actx.filter = 'none';
+        if (bisMask) { actx.globalCompositeOperation = 'destination-in'; actx.drawImage(bisMask, 0, 0); }
+        ctx.drawImage(artC, 0, 0);
+      }
+      if (bisFrame) ctx.drawImage(bisFrame, 0, 0, c.width, c.height);
+    }
+    function bisMinZoom() {
+      const c = document.getElementById('bis-canv');
+      if (!bisArt || !c) return 1;
+      const b = bisBox || { w: c.width, h: c.height };
+      return Math.min(400, Math.max(1, Math.ceil(Math.max(b.w / bisArt.width, b.h / bisArt.height) * 100)));
+    }
+    function bisReset() {
+      const c = document.getElementById('bis-canv'), b = bisBox || { w: c.width, h: c.height, cx: c.width / 2, cy: c.height / 2 };
+      document.getElementById('bis-br').value = 100; document.getElementById('bis-ct').value = 100; document.getElementById('bis-sat').value = 100;
+      if (bisArt) {
+        const minZ = bisMinZoom();
+        const zEl = document.getElementById('bis-zoom'); zEl.min = minZ; zEl.value = minZ;
+        bisOx = Math.round(b.cx - c.width / 2); bisOy = Math.round(b.cy - c.height / 2);
+        bisClamp();
+      }
+      bisDraw();
+    }
+    function openBldIconStudio(mode = 'slot') {
+      bisTargetMode = mode === 'info' ? 'info' : 'slot';
+      const frSrc = ((DATA._build_tree_assets || {}).bld_icon_frame) || '';
+      const c = document.getElementById('bis-canv');
+      if (frSrc && !bisFrame) {
+        const im = new Image();
+        im.onload = () => {
+          c.width = im.width; c.height = im.height;
+          c.style.width = (im.width * 3) + 'px'; c.style.height = (im.height * 3) + 'px';
+          bisFrame = im; bisMask = bisBuildMask(im, im.width, im.height); bisReset();
+        };
+        im.src = frSrc;
+      } else { bisDraw(); }
+      document.getElementById('bld-icon-studio-modal').style.display = 'flex';
+    }
+    function closeBldIconStudio() { document.getElementById('bld-icon-studio-modal').style.display = 'none'; }
+    function bisClamp() {
+      const c = document.getElementById('bis-canv'), zEl = document.getElementById('bis-zoom');
+      if (!bisArt || !c || !zEl) return;
+      const b = bisBox || { x0: 0, y0: 0, w: c.width, h: c.height };
+      const minZ = bisMinZoom();
+      zEl.min = minZ;
+      if (Number(zEl.value) < minZ) zEl.value = minZ;
+      const z = Number(zEl.value) / 100, iw = bisArt.width * z, ih = bisArt.height * z;
+      const bx = (c.width - iw) / 2, by = (c.height - ih) / 2;
+      bisOx = Math.min(b.x0 - bx, Math.max(b.x0 + b.w - iw - bx, bisOx));
+      bisOy = Math.min(b.y0 - by, Math.max(b.y0 + b.h - ih - by, bisOy));
+    }
+    async function bisApply() {
+      bisClamp(); bisDraw();
+      const outUrl = document.getElementById('bis-canv').toDataURL('image/png');
+      if (bisTargetMode === 'info' && activeEditBuilding) {
+        activeInfoIconB64 = outUrl;
+        const iconEl = document.getElementById('info-icon');
+        if (iconEl) { iconEl.src = outUrl; iconEl.style.display = 'block'; }
+        closeBldIconStudio();
+        const curTitle = (document.getElementById('edit-bld-title')?.value ?? activeEditBuilding.title ?? '').trim() || activeEditBuilding.bid;
+        const curDesc = (document.getElementById('edit-bld-desc')?.value ?? activeEditBuilding.desc ?? '').trim();
+        showBusyOverlay('Сохранение иконки постройки в IconBld.ff...');
+        try {
+          const resp = await fetch('/api/edit_building_text', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              bid: activeEditBuilding.bid,
+              title: curTitle,
+              desc: curDesc,
+              icon_b64: outUrl
+            })
+          });
+          const res = await resp.json();
+          if (!res.ok) {
+            await uiAlert('Ошибка: ' + res.message);
+            return;
+          }
+          activeEditBuilding.icon = outUrl;
+          activeInfoIconB64 = '';
+          if (window.parent !== window) window.parent.postMessage('refreshCatalog', '*');
+          window.location.href = `Disciples2_Capitals.html?race=${currentRace}&t=${Date.now()}#${currentRace}`;
+        } catch (e) {
+          await uiAlert('Не удалось сохранить иконку: ' + e);
+        } finally {
+          hideBusyOverlay();
+        }
+        return;
+      }
+      setupCustomIconB64 = outUrl;
+      setupSelectedIcon = '__CUSTOM__';
+      renderSlotIconGrid();
+      closeBldIconStudio();
+    }
+    document.getElementById('bis-file').onchange = (e) => {
+      const f = e.target.files[0]; if (!f) return;
+      const r = new FileReader();
+      r.onload = (ev) => { const im = new Image(); im.onload = () => { bisArt = im; bisReset(); }; im.src = ev.target.result; };
+      r.readAsDataURL(f);
+    };
+    ['bis-zoom', 'bis-br', 'bis-ct', 'bis-sat'].forEach(id => document.getElementById(id).oninput = () => { bisClamp(); bisDraw(); });
+    (() => {
+      const c = document.getElementById('bis-canv'); let drag = false, sx = 0, sy = 0;
+      c.onmousedown = (e) => { drag = true; sx = e.clientX - bisOx * 3; sy = e.clientY - bisOy * 3; };
+      window.addEventListener('mouseup', () => { drag = false; });
+      window.addEventListener('mousemove', (e) => { if (!drag) return; bisOx = (e.clientX - sx) / 3; bisOy = (e.clientY - sy) / 3; bisClamp(); bisDraw(); });
+      c.onwheel = (e) => { e.preventDefault(); const z = document.getElementById('bis-zoom'); const st = Number(z.value) <= 30 ? 1 : 3; z.value = Math.min(400, Math.max(bisMinZoom(), Number(z.value) + (e.deltaY < 0 ? st : -st))); bisClamp(); bisDraw(); };
+    })();
+  </script>
 </body>
 </html>

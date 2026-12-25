@@ -2612,12 +2612,12 @@
                                 </select>
                             </div>
                             <div class="adv-row"><span style="color:#aaa;">Регенерация (макс 50):</span><input type="number" id="adv-regen" class="u-edit-input u-edit-num" min="0" max="50" value="${raw.REGEN ?? 0}"></div>
-                            <div class="adv-row"><span style="color:#aaa;">Опыт за убийство:</span><input type="number" id="adv-xpkill" class="u-edit-input u-edit-num" min="0" max="9999" value="${raw.XP_KILLED ?? 50}"></div>
+                            <div class="adv-row"><span style="color:#aaa;">Опыт за убийство:</span><input type="number" id="adv-xpkill" class="u-edit-input u-edit-num" min="0" max="9999" value="${raw.XP_KILLED ?? 0}"></div>
                             <div class="adv-row"><span style="color:#aaa;">Атаковать дважды:</span><input type="checkbox" id="adv-twice" ${raw.ATCK_TWICE ? 'checked' : ''}></div>
-                            <div class="adv-row"><span style="color:#aaa;">Найм (золото):</span><input type="number" id="adv-enrollg" class="u-edit-input u-edit-num" min="0" max="9999" value="${raw.ENROLL_GOLD ?? 100}"></div>
-                            <div class="adv-row"><span style="color:#aaa;">Воскрешение (золото):</span><input type="number" id="adv-reviveg" class="u-edit-input u-edit-num" min="0" max="9999" value="${raw.REVIVE_GOLD ?? 50}"></div>
-                            <div class="adv-row"><span style="color:#aaa;">Лечение (золото):</span><input type="number" id="adv-healg" class="u-edit-input u-edit-num" min="0" max="9999" value="${raw.HEAL_GOLD ?? 25}"></div>
-                            <div class="adv-row"><span style="color:#aaa;">Тренировка (золото):</span><input type="number" id="adv-traing" class="u-edit-input u-edit-num" min="0" max="9999" value="${raw.TRAIN_GOLD ?? 50}"></div>
+                            <div class="adv-row"><span style="color:#aaa;">Найм (золото):</span><input type="number" id="adv-enrollg" class="u-edit-input u-edit-num" min="0" max="9999" value="${raw.ENROLL_GOLD ?? 0}"></div>
+                            <div class="adv-row"><span style="color:#aaa;">Воскрешение (золото):</span><input type="number" id="adv-reviveg" class="u-edit-input u-edit-num" min="0" max="9999" value="${raw.REVIVE_GOLD ?? 0}"></div>
+                            <div class="adv-row"><span style="color:#aaa;">Лечение (золото):</span><input type="number" id="adv-healg" class="u-edit-input u-edit-num" min="0" max="9999" value="${raw.HEAL_GOLD ?? 0}"></div>
+                            <div class="adv-row"><span style="color:#aaa;">Тренировка (золото):</span><input type="number" id="adv-traing" class="u-edit-input u-edit-num" min="0" max="9999" value="${raw.TRAIN_GOLD ?? 0}"></div>
                         </div>
                         <details style="margin-top:8px;">
                             <summary style="cursor:pointer; color:#d291ff; font-weight:600; font-size:0.9em; user-select:none;">📈 Рост характеристик за уровень (CDA: DYN_UPG1 / DYN_UPG2)</summary>
@@ -2756,15 +2756,15 @@
                     ${isAdvancedEdit ? `<div style="display:flex; justify-content:space-between; align-items:center; padding:4px 0; border-bottom:1px solid rgba(255,255,255,0.04);"><span style="color:#999; font-weight:600;">Категория лидера (LEADER_CAT):</span><select id="adv-lcat" class="u-edit-input">${lcatOpts}</select></div>` : ''}
                     <div style="display:flex; justify-content:space-between; align-items:center; padding:4px 0; border-bottom:1px solid rgba(255,255,255,0.04);">
                         <span style="color:#999; font-weight:600;">Лидерство (макс 6):</span>
-                        <input type="number" id="edit-ldr-lead" class="u-edit-input u-edit-num" min="0" max="6" value="${lStats['Лидерство'] || 3}">
+                        <input type="number" id="edit-ldr-lead" class="u-edit-input u-edit-num" min="0" max="6" value="${lStats['Лидерство'] ?? 0}">
                     </div>
                     <div style="display:flex; justify-content:space-between; align-items:center; padding:4px 0; border-bottom:1px solid rgba(255,255,255,0.04);">
                         <span style="color:#999; font-weight:600;">Движение (Move, макс 99):</span>
-                        <input type="number" id="edit-ldr-move" class="u-edit-input u-edit-num" min="0" max="99" value="${lStats['Очки движения'] || 20}">
+                        <input type="number" id="edit-ldr-move" class="u-edit-input u-edit-num" min="0" max="99" value="${lStats['Очки движения'] ?? 0}">
                     </div>
                     <div style="display:flex; justify-content:space-between; align-items:center; padding:4px 0;">
                         <span style="color:#999; font-weight:600;">Обзор (Scout, макс 99):</span>
-                        <input type="number" id="edit-ldr-scout" class="u-edit-input u-edit-num" min="0" max="99" value="${lStats['Обзор'] || 4}">
+                        <input type="number" id="edit-ldr-scout" class="u-edit-input u-edit-num" min="0" max="99" value="${lStats['Обзор'] ?? 0}">
                     </div>
                     ${isAdvancedEdit ? `
                         <div style="display:flex; flex-direction:column; gap:5px; margin-top:6px;">
@@ -3130,7 +3130,13 @@
             isAdvancedEdit = false;
             pendingCapitalContext = null;
             const portImg = document.getElementById('det-portrait');
-            if (portImg) { portImg.classList.remove('editable-port'); portImg.onclick = null; }
+            if (portImg) {
+                portImg.classList.remove('editable-port');
+                portImg.removeAttribute('title');
+                portImg.onclick = null;
+            }
+            const portPhCancel = document.getElementById('det-portrait-placeholder');
+            if (portPhCancel) portPhCancel.onclick = null;
             const portTipCancel = document.getElementById('det-portrait-tooltip');
             if (portTipCancel) portTipCancel.classList.remove('visible');
             const animImgCancel = document.getElementById('det-anim');
@@ -3200,8 +3206,8 @@
             const curUcatSubmit = parseInt(document.getElementById('adv-ucat')?.value ?? (currentOpenedUnit.raw_dbf?.UNIT_CAT ?? 0), 10);
             const isMapCatSubmit = [1, 2, 4, 5].includes(curUcatSubmit);
             const minLeadSubmit = (curUcatSubmit === 2) ? (getCurrentEditingIsSmall() ? 1 : 2) : (isMapCatSubmit ? 1 : 0);
-            const rawLeadVal = parseInt(document.getElementById('edit-ldr-lead')?.value ?? 1, 10);
-            const leaderPayload = (isMapCatSubmit || isAdvancedEdit) ? {
+            const rawLeadVal = parseInt(document.getElementById('edit-ldr-lead')?.value ?? 0, 10);
+            const leaderPayload = isMapCatSubmit ? {
                 leadership: Math.max(minLeadSubmit, Math.min(6, isNaN(rawLeadVal) ? minLeadSubmit : rawLeadVal)),
                 move: parseInt(document.getElementById('edit-ldr-move')?.value ?? 0, 10),
                 scout: parseInt(document.getElementById('edit-ldr-scout')?.value ?? 0, 10)
@@ -3293,7 +3299,7 @@
                 DEATH_ANIM: parseInt(document.getElementById('adv-death')?.value) || 5,
                 SIZE_SMALL: (document.getElementById('adv-size')?.value !== '2'),
                 REGEN: parseInt(document.getElementById('adv-regen')?.value) || 0,
-                XP_KILLED: parseInt(document.getElementById('adv-xpkill')?.value) || 50,
+                XP_KILLED: parseInt(document.getElementById('adv-xpkill')?.value) || 0,
                 ATCK_TWICE: Boolean(document.getElementById('adv-twice')?.checked),
                 WATER_ONLY: Boolean(document.getElementById('adv-water')?.checked),
                 CAN_FLY: Boolean(document.getElementById('adv-fly')?.checked),
@@ -3305,7 +3311,7 @@
                 cda_manual: cdaCustom,
                 DYN_UPG1: document.getElementById('adv-dyn1-id')?.value.trim() || 'G000000000',
                 DYN_UPG2: document.getElementById('adv-dyn2-id')?.value.trim() || 'G000000000',
-                DYN_UPG_LV: Math.max(2, Math.min(98, parseInt(document.getElementById('adv-dyn-lv')?.value, 10) || 10)),
+                DYN_UPG_LV: parseInt(document.getElementById('adv-dyn-lv')?.value, 10) || 0,
                 CDA1: collectCda(1),
                 CDA2: collectCda(2),
                 ...leaderPayload
@@ -3445,6 +3451,12 @@
             const portImg = document.getElementById('det-portrait');
             const portPlaceholder = document.getElementById('det-portrait-placeholder');
             const portTipReset = document.getElementById('det-portrait-tooltip');
+            if (portImg) {
+                portImg.classList.remove('editable-port');
+                portImg.removeAttribute('title');
+                portImg.onclick = null;
+            }
+            if (portPlaceholder) portPlaceholder.onclick = null;
             if (portTipReset) portTipReset.classList.remove('visible');
             const animImgReset = document.getElementById('det-anim');
             const animTipReset = document.getElementById('det-anim-tooltip');

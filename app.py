@@ -484,7 +484,7 @@ def build_units_metadata():
             "UNIT_CAT": int(unit.get("UNIT_CAT") or 0),
             "BRANCH": int(unit.get("BRANCH") or 0),
             "SUBRACE": int(unit.get("SUBRACE") or 0),
-            "DEATH_ANIM": int(unit.get("DEATH_ANIM") or 5),
+            "DEATH_ANIM": int(unit.get("DEATH_ANIM") or 0),
             "SIZE_SMALL": bool(unit.get("SIZE_SMALL") in (True, "T", 1)),
             "REGEN": int(unit.get("REGEN") or 0),
             "ATCK_TWICE": bool(unit.get("ATCK_TWICE") in (True, "T", 1)),
@@ -497,7 +497,7 @@ def build_units_metadata():
             "TRAIN_GOLD": _parse_gold_cost(unit.get("TRAINING_C")),
             "DYN_UPG1": upg1_id or "G000000000",
             "DYN_UPG2": upg2_id or "G000000000",
-            "DYN_UPG_LV": int(unit.get("DYN_UPG_LV") or 10),
+            "DYN_UPG_LV": int(unit.get("DYN_UPG_LV") or 0),
             "CDA1": _parse_cda_dict(u1),
             "CDA2": _parse_cda_dict(u2),
             "LEADER_CAT": "None" if unit.get("LEADER_CAT") is None else str(unit.get("LEADER_CAT")),
@@ -760,15 +760,19 @@ class UnitForgeHandler(BaseHTTPRequestHandler):
         if path == "/api/ui_theme":
             theme_path = os.path.join(root_cfg.BASE_DIR, "ui_theme.json")
             theme_key = "empire"
+            snow_enabled = True
             if os.path.isfile(theme_path):
                 try:
                     with open(theme_path, "r", encoding="utf-8") as f:
                         saved = json.load(f)
-                    if isinstance(saved, dict) and saved.get("theme"):
-                        theme_key = str(saved["theme"])
+                    if isinstance(saved, dict):
+                        if saved.get("theme"):
+                            theme_key = str(saved["theme"])
+                        if isinstance(saved.get("snow"), bool):
+                            snow_enabled = saved["snow"]
                 except Exception:
                     pass
-            self._send_bytes(json.dumps({"ok": True, "theme": theme_key}, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+            self._send_bytes(json.dumps({"ok": True, "theme": theme_key, "snow": snow_enabled}, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
             return
 
         if path == "/api/dock_layout":
@@ -970,7 +974,14 @@ class UnitForgeHandler(BaseHTTPRequestHandler):
             icon_key = unquote(path[len("/api/bld_icon/"):]).upper()
             uri = _get_cached_bld_icons().get(icon_key)
             if uri and "," in uri:
-                return self._send_bytes(base64.b64decode(uri.split(",", 1)[1]), "image/png")
+                raw_png = base64.b64decode(uri.split(",", 1)[1])
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(raw_png)))
+                self.send_header("Cache-Control", "no-store, must-revalidate")
+                self.end_headers()
+                self.wfile.write(raw_png)
+                return
             return self.send_error(404)
 
         if path == "/api/capital_icons":
@@ -1058,8 +1069,13 @@ class UnitForgeHandler(BaseHTTPRequestHandler):
             raw_body = self.rfile.read(content_len).decode("utf-8") if content_len > 0 else "{}"
             payload = json.loads(raw_body)
             theme_path = os.path.join(root_cfg.BASE_DIR, "ui_theme.json")
+            snow_val = payload.get("snow")
+            data = {
+                "theme": str(payload.get("theme", "empire")),
+                "snow": snow_val if isinstance(snow_val, bool) else True,
+            }
             with open(theme_path, "w", encoding="utf-8") as f:
-                json.dump({"theme": str(payload.get("theme", "empire"))}, f, ensure_ascii=False, indent=2)
+                json.dump(data, f, ensure_ascii=False, indent=2)
             self._send_bytes(b'{"ok":true}', "application/json; charset=utf-8")
             return
 
@@ -1111,7 +1127,15 @@ class UnitForgeHandler(BaseHTTPRequestHandler):
                 bid = str(payload.get("bid", "")).strip().upper()
                 new_title = str(payload.get("title", "")).strip()
                 new_desc = str(payload.get("desc", "")).strip()
+                icon_b64 = str(payload.get("icon_b64", "")).strip()
                 ok, msg = apply_building_text_change(bid, new_title, new_desc)
+                if ok and icon_b64.startswith("data:image/"):
+                    import build_tree_editor as bte
+                    import parsers as parsers_mod
+                    from pathlib import Path
+                    bte._write_custom_icons_to_iconbld_ff(Path(IMGS_DIR) / "IconBld.ff", [(bid, icon_b64)])
+                    parsers_mod.CAPITAL_MEDIA_CACHE["bld_path"] = ""
+                    build_capitals_html()
                 resp = json.dumps({"ok": ok, "message": msg}, ensure_ascii=False).encode("utf-8")
                 self._send_bytes(resp, "application/json; charset=utf-8", status=200 if ok else 400)
             except Exception as exc:
@@ -3048,7 +3072,9 @@ def save_edited_unit(payload):
                 if int_col in adv_dbf and adv_dbf[int_col] is not None and int_col in gunits_cols:
                     extra_ow_fields[int_col] = int(adv_dbf[int_col])
             if "DYN_UPG_LV" in adv_dbf and adv_dbf["DYN_UPG_LV"] is not None and "DYN_UPG_LV" in gunits_cols:
-                extra_ow_fields["DYN_UPG_LV"] = max(2, min(98, int(adv_dbf["DYN_UPG_LV"])))
+                dyn_lv_val = int(adv_dbf["DYN_UPG_LV"])
+                if dyn_lv_val > 0:
+                    extra_ow_fields["DYN_UPG_LV"] = max(2, min(98, dyn_lv_val))
             for bool_col in ("SIZE_SMALL", "ATCK_TWICE", "WATER_ONLY"):
                 if bool_col in adv_dbf and adv_dbf[bool_col] is not None and bool_col in gunits_cols:
                     extra_ow_fields[bool_col] = bool(adv_dbf[bool_col])
@@ -3124,7 +3150,9 @@ def save_edited_unit(payload):
                 if int_col in adv_dbf and adv_dbf[int_col] is not None and int_col in unit_data:
                     extra_unit_fields[int_col] = int(adv_dbf[int_col])
             if "DYN_UPG_LV" in adv_dbf and adv_dbf["DYN_UPG_LV"] is not None and "DYN_UPG_LV" in unit_data:
-                extra_unit_fields["DYN_UPG_LV"] = max(2, min(98, int(adv_dbf["DYN_UPG_LV"])))
+                dyn_lv_val = int(adv_dbf["DYN_UPG_LV"])
+                if dyn_lv_val > 0:
+                    extra_unit_fields["DYN_UPG_LV"] = max(2, min(98, dyn_lv_val))
             for bool_col in ("SIZE_SMALL", "ATCK_TWICE", "WATER_ONLY"):
                 if bool_col in adv_dbf and adv_dbf[bool_col] is not None and bool_col in unit_data:
                     extra_unit_fields[bool_col] = bool(adv_dbf[bool_col])
